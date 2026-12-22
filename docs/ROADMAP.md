@@ -9,8 +9,15 @@ Hoja de ruta incremental para el reemplazo modular de shell en Windows 11 escrit
 - **Hito 2 (`v0.2.0-hito2`) — IPC local por Named Pipes:** mensajes tipados JSONL (`ShellCommand` / `ShellResponse`), servidor en segundo plano dentro de `wlasma-session` y cliente CLI `wlasma-ctl` (`ping`, `launch`, `shutdown`).
 - **Hito 3 (`v0.3.0-hito3`) — Parser de paquetes KDE Store:** lectura de `metadata.json`, esquemas `.colors` (INI), descubrimiento de SVGs/iconos (ej. `Nova 7`), mapeo inicial a `AeroPaletteTokens` (`LightAero` / `DarkAero`) y validación local mediante `wlasma-ctl inspect-theme`.
 
-## Hito 4 — Barra y dock (en desglose incremental)
+## Hito 4 — Barra y dock (completado)
 
 - **Hito 4A (completado en `ecfe7a0`) — Taskbar nativa reversible:** ocultamiento y restauración segura de `Shell_TrayWnd` y `Shell_SecondaryTrayWnd` mediante `NativeTaskbarGuard` RAII, flag opcional `--hide-taskbar` y flag de rescate `--restore` (sin matar `explorer.exe` ni tocar `Winlogon\Shell`).
-- **Hito 4B (endurecido y auditado en `feat/hito4-bar-and-dock`) — Render visual con tokens KDE Aero + base multi-barra:** render 9-slice SVG/SVGZ con capa alfa premultiplicada (`UpdateLayeredWindow`, 0 fugas GDI confirmadas), reloj del sistema en vivo, cambio de tema en caliente vía `wlasma-ctl switch-theme`, respaldo no destructivo de workarea (`SPI_GETWORKAREA` / `SPI_SETWORKAREA`), restauración idempotente en `CTRL_CLOSE_EVENT`/pánico, diagnóstico `wlasma-ctl doctor`, base multi-barra en `wlasma-ipc` (`CreatePanel`, `SetPanelMode`, `ListPanels`, `PanelMode::Bar | Dock`) y menú contextual estilo Plasma (`WM_RBUTTONUP` / `TrackPopupMenu`).
-- **Hito 4C (en progreso en `feat/hito4-bar-and-dock`) — Multi-barra y Dock flotante real:** `PanelHost` multi-ventana (`Top` / `Bottom`, creación/cierre desde menú contextual o `wlasma-ctl create-panel` / `remove-panel`), conversión real en vivo `Bar <-> Dock` flotante centrado con `FrameBorders::ALL`, ajuste exacto DWM (`DWMWA_EXTENDED_FRAME_BOUNDS`) para ventanas maximizadas sin huecos. Pendiente: widgets/módulos y lanzador (Open-Shell / Flow Launcher).
+- **Hito 4B (`v0.4.0-hito4b`, endurecido y auditado) — Render visual con tokens KDE Aero + base multi-barra:** render 9-slice SVG/SVGZ con capa alfa premultiplicada (`UpdateLayeredWindow`, 0 fugas GDI confirmadas), compensación de transforms de ancestros en `resvg` (soporte completo de `Oxicolor-dark` / `Oxicolor-light`), reloj del sistema en vivo, cambio de tema en caliente vía `wlasma-ctl switch-theme`, respaldo no destructivo de workarea (`SPI_GETWORKAREA` / `SPI_SETWORKAREA`), restauración idempotente en `CTRL_CLOSE_EVENT`/pánico y diagnóstico `wlasma-ctl doctor`.
+- **Hito 4C (`v0.4.1-hito4c`, completado) — Multi-barra real y Dock flotante:** `PanelHost` multi-ventana (`Top` / `Bottom`, creación/cierre desde menú contextual estilo Plasma o `wlasma-ctl create-panel` / `remove-panel`), conversión real en vivo `Bar <-> Dock` flotante centrado con `FrameBorders::ALL`, `SPI_SETWORKAREA` silencioso + notificación directa por ventana (evitando reversiones de hooks externos en `Shell_TrayWnd`) y ajuste exacto DWM (`DWMWA_EXTENDED_FRAME_BOUNDS`) para ventanas maximizadas sin huecos.
+
+## Siguiente hito — Hito 5 (Módulos y widgets de escritorio)
+
+- Lista de ventanas activas / gestor de tareas en barra y Dock.
+- Menú de inicio y lanzador rápido (inspirado en Open-Shell y Flow Launcher).
+- Bandeja del sistema e integración de iconos (`Nova 7`).
+- Evolución gradual del renderizado hacia GPUI / wgpu.
