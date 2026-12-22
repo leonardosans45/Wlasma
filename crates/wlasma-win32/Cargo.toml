@@ -1,0 +1,9 @@
+[package]
+name = "wlasma-win32"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+windows.workspace = true
