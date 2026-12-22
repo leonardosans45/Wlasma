@@ -29,10 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::{
-    ensure_window_class_registered, notify_workarea_change, query_primary_screen_size, render,
-    scale_for_system_dpi, set_system_workarea, AppBarEdge, BarThemeStyle, ContextMenuAction,
-    Win32Error, WorkAreaMode, WorkAreaRect, CLOCK_INTERVAL_MS, CLOCK_TIMER_ID,
-    MENU_ID_CLOSE_PANEL, MENU_ID_CREATE_BOTTOM_BAR, MENU_ID_CREATE_TOP_BAR,
+    ensure_window_class_registered, get_system_workarea, notify_workarea_change,
+    query_primary_screen_size, render, scale_for_system_dpi, set_system_workarea, AppBarEdge,
+    BarThemeStyle, ContextMenuAction, Win32Error, WorkAreaMode, WorkAreaRect, CLOCK_INTERVAL_MS,
+    CLOCK_TIMER_ID, MENU_ID_CLOSE_PANEL, MENU_ID_CREATE_BOTTOM_BAR, MENU_ID_CREATE_TOP_BAR,
     MENU_ID_RESTORE_AND_EXIT, MENU_ID_TOGGLE_DOCK, WM_APPBAR_CALLBACK,
 };
 
@@ -395,14 +395,27 @@ impl PanelHost {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         }
 
-        let appbar_registered = if self.mode == WorkAreaMode::AppBar {
+        let should_register_appbar = match self.mode {
+            WorkAreaMode::AppBar => true,
+            WorkAreaMode::ExclusiveEdge => {
+                let screen_h = query_primary_screen_size().map(|(_, h)| h).unwrap_or(0);
+                get_system_workarea()
+                    .map(|wa| match edge {
+                        AppBarEdge::Top => wa.top == 0,
+                        AppBarEdge::Bottom => screen_h > 0 && wa.bottom == screen_h,
+                    })
+                    .unwrap_or(false)
+            }
+        };
+
+        let appbar_registered = if should_register_appbar {
             let mut abd = APPBARDATA {
                 cbSize: size_of::<APPBARDATA>() as u32,
                 hWnd: hwnd,
                 uCallbackMessage: WM_APPBAR_CALLBACK,
                 ..Default::default()
             };
-            // SAFETY: Registro estándar AppBar cuando no se oculta la taskbar nativa.
+            // SAFETY: Registro estándar AppBar para que Windows adapte las ventanas al tamaño real.
             unsafe { SHAppBarMessage(ABM_NEW, &mut abd) != 0 }
         } else {
             false
@@ -474,7 +487,7 @@ impl PanelHost {
                     .can_close
                     .store(can_close, Ordering::SeqCst);
 
-                if self.mode == WorkAreaMode::AppBar && panel.appbar_registered {
+                if panel.appbar_registered {
                     let mut abd = APPBARDATA {
                         cbSize: size_of::<APPBARDATA>() as u32,
                         hWnd: panel.hwnd,
@@ -492,9 +505,18 @@ impl PanelHost {
                         ..Default::default()
                     };
                     SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-                    match panel.edge {
-                        AppBarEdge::Top => abd.rc.bottom = abd.rc.top + rect.height(),
-                        AppBarEdge::Bottom => abd.rc.top = abd.rc.bottom - rect.height(),
+                    if self.mode == WorkAreaMode::ExclusiveEdge {
+                        abd.rc = RECT {
+                            left: rect.left,
+                            top: rect.top,
+                            right: rect.right,
+                            bottom: rect.bottom,
+                        };
+                    } else {
+                        match panel.edge {
+                            AppBarEdge::Top => abd.rc.bottom = abd.rc.top + rect.height(),
+                            AppBarEdge::Bottom => abd.rc.top = abd.rc.bottom - rect.height(),
+                        }
                     }
                     SHAppBarMessage(ABM_SETPOS, &mut abd);
                 }
@@ -514,7 +536,9 @@ impl PanelHost {
         }
 
         if self.mode == WorkAreaMode::ExclusiveEdge {
-            let _ = set_system_workarea(desktop_wa);
+            if get_system_workarea().ok() != Some(desktop_wa) {
+                let _ = set_system_workarea(desktop_wa);
+            }
             let _ = notify_workarea_change(true);
         }
     }

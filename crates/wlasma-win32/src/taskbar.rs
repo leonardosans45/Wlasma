@@ -408,6 +408,17 @@ impl NativeTaskbarGuard {
         let target_state = original_taskbar_state.unwrap_or(0) | (ABS_AUTOHIDE as usize);
         let _ = set_native_taskbar_state(target_state);
         let hidden_summary = hide_native_taskbar();
+        if let Some(orig) = original_workarea {
+            // Esperar brevemente a que `explorer.exe` suelte la franja nativa tras `ABS_AUTOHIDE`.
+            for _ in 0..12 {
+                if let Ok(wa) = get_system_workarea() {
+                    if (orig.top > 0 && wa.top == 0) || wa != orig {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
         Self {
             active: true,
             original_workarea,

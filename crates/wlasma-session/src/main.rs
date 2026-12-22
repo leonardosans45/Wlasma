@@ -13,7 +13,7 @@ use wlasma_theme::{
     ThemeSurfaceMetrics,
 };
 use wlasma_win32::{
-    dock_width_for_screen, enable_dpi_awareness, primary_screen_width,
+    dock_width_for_screen, enable_dpi_awareness, get_system_workarea, primary_screen_width,
     restore_native_taskbar_and_workarea, scale_for_system_dpi, serve_named_pipe, wake_named_pipe,
     AppBarEdge, BarColor, BarThemeStyle, ContextMenuAction, NativeTaskbarGuard, PanelHost,
     PanelHostHandle, WorkAreaMode, BRAND_ITEM_WIDTH_PX, CLOCK_ITEM_WIDTH_PX,
@@ -726,6 +726,10 @@ fn main() -> ExitCode {
     ) {
         eprintln!("[wlasma-session] Error al crear el panel principal: {err}");
         return ExitCode::FAILURE;
+    }
+
+    if let Ok(wa) = get_system_workarea() {
+        println!("[wlasma-session] Workarea real confirmado por Windows: {wa}");
     }
 
     println!("[wlasma-session] Named Pipe IPC escuchando en: {pipe_name}");
