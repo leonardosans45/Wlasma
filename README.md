@@ -34,6 +34,6 @@ cargo run -p wlasma-session
 
 ## Siguientes hitos
 
-- **Hito 1:** Ventana nativa Win32/GPUI + reserva real de workarea con `SHAppBarMessage`.
+- **Hito 1 (implementado en `feat/hito1-win32-workarea`):** Ventana AppBar Win32 sin bordes, reserva real de workarea con `SHAppBarMessage` y liberación reversible vía `Drop` + `Ctrl+C`.
 - **Hito 2:** IPC real (Named Pipes) sobre `wlasma-ipc`.
 - **Hito 3:** Parser de paquetes de la KDE Store (`.colors`, `metadata.json`, SVGs) en `wlasma-theme`.
