@@ -164,8 +164,13 @@ fn run_doctor(pipe_name: &str) -> ExitCode {
     let diag = inspect_taskbar_diagnostics();
 
     println!("[wlasma-ctl doctor]");
+    let autohide_str = match diag.native_taskbar_autohide {
+        Some(true) => "sí",
+        Some(false) => "no",
+        None => "desconocido",
+    };
     println!(
-        "Shell_TrayWnd: encontrada={}, visible={}",
+        "Shell_TrayWnd: encontrada={}, visible={}, autohide={autohide_str}",
         if diag.primary_found { "sí" } else { "no" },
         if diag.primary_visible { "sí" } else { "no" }
     );

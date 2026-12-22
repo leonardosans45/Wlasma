@@ -14,6 +14,9 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::UI::Shell::{
+    SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW,
@@ -39,6 +42,7 @@ pub struct TaskbarSummary {
 pub struct TaskbarDiagnostics {
     pub primary_found: bool,
     pub primary_visible: bool,
+    pub native_taskbar_autohide: Option<bool>,
     pub secondary_count: usize,
     pub secondary_visible_count: usize,
     pub current_workarea: Option<WorkAreaRect>,
@@ -55,6 +59,8 @@ pub fn inspect_taskbar_diagnostics() -> TaskbarDiagnostics {
         Some(hwnd) => (true, unsafe { IsWindowVisible(hwnd).as_bool() }),
         None => (false, false),
     };
+    let native_taskbar_autohide =
+        get_native_taskbar_state().map(|s| (s & ABS_AUTOHIDE as usize) != 0);
     let secondary_visible_count = secondaries
         .iter()
         // SAFETY: cada `hwnd` es un handle recién obtenido de `Shell_SecondaryTrayWnd`.
@@ -64,6 +70,7 @@ pub fn inspect_taskbar_diagnostics() -> TaskbarDiagnostics {
     TaskbarDiagnostics {
         primary_found,
         primary_visible,
+        native_taskbar_autohide,
         secondary_count: secondaries.len(),
         secondary_visible_count,
         current_workarea: get_system_workarea().ok(),
@@ -72,6 +79,36 @@ pub fn inspect_taskbar_diagnostics() -> TaskbarDiagnostics {
     }
 }
 
+fn get_native_taskbar_state() -> Option<usize> {
+    let tray = find_native_taskbars().0?;
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: tray,
+        ..Default::default()
+    };
+    // SAFETY: `abd` tiene `cbSize` y `hWnd` válido de `Shell_TrayWnd`.
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
+    Some(state)
+}
+
+fn set_native_taskbar_state(state: usize) -> bool {
+    let Some(tray) = find_native_taskbars().0 else {
+        return false;
+    };
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        hWnd: tray,
+        lParam: LPARAM(state as isize),
+        ..Default::default()
+    };
+    // SAFETY: `abd` tiene `cbSize`, `hWnd` válido y `lParam` con los flags `ABS_*`.
+    unsafe {
+        let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    }
+    true
+}
+
+#[cfg(test)]
 fn resolve_backup_workarea(
     existing_backup: Option<WorkAreaRect>,
     current_workarea: Option<WorkAreaRect>,
@@ -156,18 +193,21 @@ pub fn restore_native_taskbar() -> TaskbarSummary {
     apply_taskbar_visibility(SW_SHOW)
 }
 
-/// Restaura primero el workarea respaldado (si existe), muestra la barra nativa y notifica
-/// a las ventanas maximizadas para que se adapten al nuevo `workarea` (`--restore`).
+/// Restaura el estado original de `Shell_TrayWnd` (`ABM_SETSTATE`), muestra la barra nativa,
+/// restaura el workarea respaldado y notifica a las ventanas maximizadas (`--restore`).
 pub fn restore_native_taskbar_and_workarea() -> (Option<WorkAreaRect>, TaskbarSummary) {
-    let restored_workarea = read_workarea_backup().and_then(|saved| {
-        if set_system_workarea(saved).is_ok() {
+    let backup = read_workarea_backup_entry();
+    let orig_state = backup.and_then(|b| b.taskbar_state).unwrap_or(0);
+    let _ = set_native_taskbar_state(orig_state);
+    let summary = restore_native_taskbar();
+    let restored_workarea = backup.and_then(|b| {
+        if set_system_workarea(b.rect).is_ok() {
             clear_workarea_backup();
-            Some(saved)
+            Some(b.rect)
         } else {
             None
         }
     });
-    let summary = restore_native_taskbar();
     let _ = notify_workarea_change(true);
     (restored_workarea, summary)
 }
@@ -337,35 +377,42 @@ unsafe extern "system" fn enum_refit_maximized_proc(hwnd: HWND, lparam: LPARAM) 
     BOOL(1)
 }
 
-/// Guard RAII que respalda el workarea original, oculta la taskbar nativa y restaura ambos en `Drop`
-/// (primero `SPI_SETWORKAREA`, luego `SW_SHOW`).
+/// Guard RAII que respalda el workarea y estado original de `Shell_TrayWnd`, activa
+/// `ABS_AUTOHIDE` temporalmente para que `explorer.exe` libere su reserva de workarea,
+/// oculta la taskbar nativa y restaura todo en `Drop`.
 pub struct NativeTaskbarGuard {
     active: bool,
     original_workarea: Option<WorkAreaRect>,
+    original_taskbar_state: Option<usize>,
     hidden_summary: TaskbarSummary,
 }
 
 impl NativeTaskbarGuard {
     /// Respalda el workarea actual (sin sobrescribir un respaldo válido previo),
-    /// oculta la taskbar nativa y garantiza la restauración en `Drop`.
+    /// pone `Shell_TrayWnd` en `ABS_AUTOHIDE`, oculta la taskbar y garantiza restauración en `Drop`.
     pub fn acquire() -> Self {
-        let existing_backup = read_workarea_backup();
-        let current_workarea = if existing_backup.is_some() {
-            None
+        let existing = read_workarea_backup_entry();
+        let (original_workarea, original_taskbar_state) = if let Some(entry) = existing {
+            (Some(entry.rect), entry.taskbar_state)
         } else {
-            get_system_workarea().ok()
-        };
-        let (original_workarea, should_write) =
-            resolve_backup_workarea(existing_backup, current_workarea);
-        if should_write {
-            if let Some(orig) = original_workarea {
-                write_workarea_backup(orig);
+            let wa = get_system_workarea().ok();
+            let state = get_native_taskbar_state();
+            if let Some(rect) = wa {
+                write_workarea_backup_entry(WorkAreaBackup {
+                    rect,
+                    taskbar_state: state,
+                });
             }
-        }
+            (wa, state)
+        };
+
+        let target_state = original_taskbar_state.unwrap_or(0) | (ABS_AUTOHIDE as usize);
+        let _ = set_native_taskbar_state(target_state);
         let hidden_summary = hide_native_taskbar();
         Self {
             active: true,
             original_workarea,
+            original_taskbar_state,
             hidden_summary,
         }
     }
@@ -380,14 +427,22 @@ impl NativeTaskbarGuard {
         self.hidden_summary
     }
 
-    /// Restaura primero el workarea original y después muestra las barras nativas (idempotente).
+    /// Restaura el estado `ABM_SETSTATE` original, muestra las barras nativas y restaura el workarea (idempotente).
     pub fn restore_now(&mut self) -> Option<(Option<WorkAreaRect>, TaskbarSummary)> {
         if !self.active {
             return None;
         }
         self.active = false;
 
-        let target_workarea = self.original_workarea.or_else(read_workarea_backup);
+        let backup = read_workarea_backup_entry();
+        let target_state = self
+            .original_taskbar_state
+            .or_else(|| backup.and_then(|b| b.taskbar_state))
+            .unwrap_or(0);
+        let _ = set_native_taskbar_state(target_state);
+        let summary = restore_native_taskbar();
+
+        let target_workarea = self.original_workarea.or_else(|| backup.map(|b| b.rect));
         let restored_workarea = target_workarea.and_then(|orig| {
             if set_system_workarea(orig).is_ok() {
                 clear_workarea_backup();
@@ -396,7 +451,6 @@ impl NativeTaskbarGuard {
                 None
             }
         });
-        let summary = restore_native_taskbar();
         let _ = notify_workarea_change(true);
         Some((restored_workarea, summary))
     }
@@ -408,34 +462,75 @@ impl Drop for NativeTaskbarGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkAreaBackup {
+    rect: WorkAreaRect,
+    taskbar_state: Option<usize>,
+}
+
 fn workarea_backup_path() -> PathBuf {
     std::env::temp_dir().join(WORKAREA_BACKUP_FILENAME)
 }
 
+#[cfg(test)]
 fn format_workarea_backup(rect: WorkAreaRect) -> String {
-    format!("{},{},{},{}", rect.left, rect.top, rect.right, rect.bottom)
+    format_workarea_backup_entry(WorkAreaBackup {
+        rect,
+        taskbar_state: None,
+    })
 }
 
+#[cfg(test)]
 fn parse_workarea_backup(raw: &str) -> Option<WorkAreaRect> {
+    parse_workarea_backup_entry(raw).map(|b| b.rect)
+}
+
+fn format_workarea_backup_entry(backup: WorkAreaBackup) -> String {
+    match backup.taskbar_state {
+        Some(state) => format!(
+            "{},{},{},{},{}",
+            backup.rect.left, backup.rect.top, backup.rect.right, backup.rect.bottom, state
+        ),
+        None => format!(
+            "{},{},{},{}",
+            backup.rect.left, backup.rect.top, backup.rect.right, backup.rect.bottom
+        ),
+    }
+}
+
+fn parse_workarea_backup_entry(raw: &str) -> Option<WorkAreaBackup> {
     let parts: Vec<&str> = raw.trim().split(',').collect();
-    if parts.len() != 4 {
+    if parts.len() != 4 && parts.len() != 5 {
         return None;
     }
-    Some(WorkAreaRect {
+    let rect = WorkAreaRect {
         left: parts[0].parse().ok()?,
         top: parts[1].parse().ok()?,
         right: parts[2].parse().ok()?,
         bottom: parts[3].parse().ok()?,
+    };
+    let taskbar_state = if parts.len() == 5 {
+        Some(parts[4].parse().ok()?)
+    } else {
+        None
+    };
+    Some(WorkAreaBackup {
+        rect,
+        taskbar_state,
     })
 }
 
-fn write_workarea_backup(rect: WorkAreaRect) {
-    let _ = fs::write(workarea_backup_path(), format_workarea_backup(rect));
+fn write_workarea_backup_entry(backup: WorkAreaBackup) {
+    let _ = fs::write(workarea_backup_path(), format_workarea_backup_entry(backup));
+}
+
+fn read_workarea_backup_entry() -> Option<WorkAreaBackup> {
+    let raw = fs::read_to_string(workarea_backup_path()).ok()?;
+    parse_workarea_backup_entry(&raw)
 }
 
 fn read_workarea_backup() -> Option<WorkAreaRect> {
-    let raw = fs::read_to_string(workarea_backup_path()).ok()?;
-    parse_workarea_backup(&raw)
+    read_workarea_backup_entry().map(|b| b.rect)
 }
 
 fn clear_workarea_backup() {
@@ -497,7 +592,8 @@ mod tests {
 
     use super::{
         compute_refit_rect, compute_refit_rect_with_pads, format_workarea_backup,
-        parse_workarea_backup, resolve_backup_workarea, TaskbarSummary,
+        format_workarea_backup_entry, parse_workarea_backup, parse_workarea_backup_entry,
+        resolve_backup_workarea, TaskbarSummary, WorkAreaBackup,
     };
     use crate::WorkAreaRect;
 
@@ -556,6 +652,21 @@ mod tests {
         assert_eq!(encoded, "0,60,1536,864");
         assert_eq!(parse_workarea_backup(&encoded), Some(rect));
         assert_eq!(parse_workarea_backup("invalid"), None);
+
+        let entry = WorkAreaBackup {
+            rect,
+            taskbar_state: Some(2),
+        };
+        let encoded_entry = format_workarea_backup_entry(entry);
+        assert_eq!(encoded_entry, "0,60,1536,864,2");
+        assert_eq!(parse_workarea_backup_entry(&encoded_entry), Some(entry));
+        assert_eq!(
+            parse_workarea_backup_entry("0,60,1536,864"),
+            Some(WorkAreaBackup {
+                rect,
+                taskbar_state: None,
+            })
+        );
     }
 
     #[test]
