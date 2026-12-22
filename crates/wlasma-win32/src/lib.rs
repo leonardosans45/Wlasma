@@ -26,8 +26,9 @@ pub use render::{BarColor, BarThemeStyle, BRAND_ITEM_WIDTH_PX, CLOCK_ITEM_WIDTH_
 mod taskbar;
 pub use taskbar::{
     get_system_workarea, hide_native_taskbar, inspect_taskbar_diagnostics, notify_workarea_change,
-    restore_native_taskbar, restore_native_taskbar_and_workarea, set_system_workarea,
-    NativeTaskbarGuard, TaskbarDiagnostics, TaskbarSummary,
+    notify_workarea_change_for, restore_native_taskbar, restore_native_taskbar_and_workarea,
+    set_system_workarea, set_system_workarea_silent, NativeTaskbarGuard, TaskbarDiagnostics,
+    TaskbarSummary,
 };
 
 use thiserror::Error;

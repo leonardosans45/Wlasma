@@ -29,11 +29,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::{
-    ensure_window_class_registered, get_system_workarea, notify_workarea_change,
-    query_primary_screen_size, render, scale_for_system_dpi, set_system_workarea, AppBarEdge,
-    BarThemeStyle, ContextMenuAction, Win32Error, WorkAreaMode, WorkAreaRect, CLOCK_INTERVAL_MS,
-    CLOCK_TIMER_ID, MENU_ID_CLOSE_PANEL, MENU_ID_CREATE_BOTTOM_BAR, MENU_ID_CREATE_TOP_BAR,
-    MENU_ID_RESTORE_AND_EXIT, MENU_ID_TOGGLE_DOCK, WM_APPBAR_CALLBACK,
+    ensure_window_class_registered, notify_workarea_change_for, query_primary_screen_size, render,
+    scale_for_system_dpi, set_system_workarea_silent, AppBarEdge, BarThemeStyle, ContextMenuAction,
+    Win32Error, WorkAreaMode, WorkAreaRect, CLOCK_INTERVAL_MS, CLOCK_TIMER_ID, MENU_ID_CLOSE_PANEL,
+    MENU_ID_CREATE_BOTTOM_BAR, MENU_ID_CREATE_TOP_BAR, MENU_ID_RESTORE_AND_EXIT,
+    MENU_ID_TOGGLE_DOCK, WM_APPBAR_CALLBACK,
 };
 
 const WM_HOST_COMMAND: u32 = WM_USER + 20;
@@ -395,27 +395,14 @@ impl PanelHost {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         }
 
-        let should_register_appbar = match self.mode {
-            WorkAreaMode::AppBar => true,
-            WorkAreaMode::ExclusiveEdge => {
-                let screen_h = query_primary_screen_size().map(|(_, h)| h).unwrap_or(0);
-                get_system_workarea()
-                    .map(|wa| match edge {
-                        AppBarEdge::Top => wa.top == 0,
-                        AppBarEdge::Bottom => screen_h > 0 && wa.bottom == screen_h,
-                    })
-                    .unwrap_or(false)
-            }
-        };
-
-        let appbar_registered = if should_register_appbar {
+        let appbar_registered = if self.mode == WorkAreaMode::AppBar {
             let mut abd = APPBARDATA {
                 cbSize: size_of::<APPBARDATA>() as u32,
                 hWnd: hwnd,
                 uCallbackMessage: WM_APPBAR_CALLBACK,
                 ..Default::default()
             };
-            // SAFETY: Registro estándar AppBar para que Windows adapte las ventanas al tamaño real.
+            // SAFETY: Registro estándar AppBar cuando no se oculta la taskbar nativa.
             unsafe { SHAppBarMessage(ABM_NEW, &mut abd) != 0 }
         } else {
             false
@@ -536,10 +523,8 @@ impl PanelHost {
         }
 
         if self.mode == WorkAreaMode::ExclusiveEdge {
-            if get_system_workarea().ok() != Some(desktop_wa) {
-                let _ = set_system_workarea(desktop_wa);
-            }
-            let _ = notify_workarea_change(true);
+            let _ = set_system_workarea_silent(desktop_wa);
+            let _ = notify_workarea_change_for(desktop_wa, true);
         }
     }
 

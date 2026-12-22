@@ -183,6 +183,29 @@ pub fn set_system_workarea(rect: WorkAreaRect) -> Result<(), Win32Error> {
     Ok(())
 }
 
+/// Aplica un nuevo rectángulo de workarea (`SPI_SETWORKAREA`) sin `SPIF_SENDCHANGE`,
+/// evitando despertar hooks externos enganchados a `Shell_TrayWnd` durante `ExclusiveEdge`.
+pub fn set_system_workarea_silent(rect: WorkAreaRect) -> Result<(), Win32Error> {
+    let mut rc = RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    // SAFETY: `rc` es un `RECT` válido durante toda la llamada a `SystemParametersInfoW`.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .map_err(Win32Error::WorkAreaUpdateFailed)?;
+
+    Ok(())
+}
+
 /// Oculta la barra de tareas nativa principal y todas las barras secundarias (multimonitor).
 pub fn hide_native_taskbar() -> TaskbarSummary {
     apply_taskbar_visibility(SW_HIDE)
@@ -212,8 +235,34 @@ pub fn restore_native_taskbar_and_workarea() -> (Option<WorkAreaRect>, TaskbarSu
     (restored_workarea, summary)
 }
 
+/// Notifica `WM_SETTINGCHANGE` (`SPI_SETWORKAREA`) directamente a las ventanas de aplicación
+/// visibles (omitiendo `Shell_TrayWnd` / `Progman` / `WorkerW`) y, si `refit_maximized` es `true`,
+/// reajusta las ventanas maximizadas al `workarea` indicado.
+pub fn notify_workarea_change_for(workarea: WorkAreaRect, refit_maximized: bool) -> usize {
+    // SAFETY: Consulta el monitor principal en el origen `(0, 0)`.
+    let primary_monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+
+    let mut ctx = RefitContext {
+        workarea,
+        primary_monitor,
+        self_pid: std::process::id(),
+        refit_maximized,
+        refitted: 0,
+    };
+
+    // SAFETY: `ctx` permanece vivo en el stack durante toda la llamada síncrona a `EnumWindows`.
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_refit_maximized_proc),
+            LPARAM(&mut ctx as *mut RefitContext as isize),
+        );
+    }
+
+    ctx.refitted
+}
+
 /// Difunde `WM_SETTINGCHANGE` (`SPI_SETWORKAREA`) y, si `refit_maximized` es `true`,
-/// reajusta las ventanas top-level visibles maximizadas al nuevo `workarea`.
+/// reajusta las ventanas top-level visibles maximizadas al `workarea` actual.
 pub fn notify_workarea_change(refit_maximized: bool) -> usize {
     let mut _result = 0usize;
     // SAFETY: Notificación broadcast estándar con timeout corto para evitar bloqueos por apps colgadas.
@@ -229,39 +278,16 @@ pub fn notify_workarea_change(refit_maximized: bool) -> usize {
         );
     }
 
-    if !refit_maximized {
-        return 0;
-    }
-
-    let Ok(workarea) = get_system_workarea() else {
-        return 0;
-    };
-
-    // SAFETY: Consulta el monitor principal en el origen `(0, 0)`.
-    let primary_monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-
-    let mut ctx = RefitContext {
-        workarea,
-        primary_monitor,
-        self_pid: std::process::id(),
-        refitted: 0,
-    };
-
-    // SAFETY: `ctx` permanece vivo en el stack durante toda la llamada síncrona a `EnumWindows`.
-    unsafe {
-        let _ = EnumWindows(
-            Some(enum_refit_maximized_proc),
-            LPARAM(&mut ctx as *mut RefitContext as isize),
-        );
-    }
-
-    ctx.refitted
+    get_system_workarea()
+        .map(|wa| notify_workarea_change_for(wa, refit_maximized))
+        .unwrap_or(0)
 }
 
 struct RefitContext {
     workarea: WorkAreaRect,
     primary_monitor: HMONITOR,
     self_pid: u32,
+    refit_maximized: bool,
     refitted: usize,
 }
 
@@ -301,9 +327,6 @@ unsafe extern "system" fn enum_refit_maximized_proc(hwnd: HWND, lparam: LPARAM) 
     if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
         return BOOL(1);
     }
-    if IsIconic(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
-        return BOOL(1);
-    }
 
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -313,11 +336,6 @@ unsafe extern "system" fn enum_refit_maximized_proc(hwnd: HWND, lparam: LPARAM) 
 
     let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
     if (ex_style & WS_EX_TOPMOST.0) != 0 || (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
-        return BOOL(1);
-    }
-
-    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    if monitor != ctx.primary_monitor {
         return BOOL(1);
     }
 
@@ -331,6 +349,27 @@ unsafe extern "system" fn enum_refit_maximized_proc(hwnd: HWND, lparam: LPARAM) 
         ) {
             return BOOL(1);
         }
+    }
+
+    // Notificar directamente a cada ventana de aplicación sin despertar `Shell_TrayWnd`.
+    let mut _notify_res = 0usize;
+    let _ = SendMessageTimeoutW(
+        hwnd,
+        WM_SETTINGCHANGE,
+        WPARAM(SPI_SETWORKAREA.0 as usize),
+        LPARAM(0),
+        SMTO_ABORTIFHUNG | SMTO_NORMAL,
+        100,
+        Some(&mut _notify_res),
+    );
+
+    if !ctx.refit_maximized || IsIconic(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+        return BOOL(1);
+    }
+
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if monitor != ctx.primary_monitor {
+        return BOOL(1);
     }
 
     let mut win_rect = RECT::default();
@@ -410,7 +449,7 @@ impl NativeTaskbarGuard {
         let hidden_summary = hide_native_taskbar();
         if let Some(orig) = original_workarea {
             // Esperar brevemente a que `explorer.exe` suelte la franja nativa tras `ABS_AUTOHIDE`.
-            for _ in 0..12 {
+            for _ in 0..4 {
                 if let Ok(wa) = get_system_workarea() {
                     if (orig.top > 0 && wa.top == 0) || wa != orig {
                         break;
