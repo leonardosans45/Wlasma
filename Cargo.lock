@@ -337,6 +337,7 @@ name = "wlasma-ctl"
 version = "0.1.0"
 dependencies = [
  "wlasma-ipc",
+ "wlasma-theme",
 ]
 
 [[package]]
@@ -363,6 +364,8 @@ name = "wlasma-theme"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
