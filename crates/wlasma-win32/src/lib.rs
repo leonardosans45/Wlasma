@@ -19,14 +19,15 @@ pub use render::{BarColor, BarThemeStyle, BRAND_ITEM_WIDTH_PX, CLOCK_ITEM_WIDTH_
 
 mod taskbar;
 pub use taskbar::{
-    get_system_workarea, hide_native_taskbar, notify_workarea_change, restore_native_taskbar,
-    restore_native_taskbar_and_workarea, set_system_workarea, NativeTaskbarGuard, TaskbarSummary,
+    get_system_workarea, hide_native_taskbar, inspect_taskbar_diagnostics, notify_workarea_change,
+    restore_native_taskbar, restore_native_taskbar_and_workarea, set_system_workarea,
+    NativeTaskbarGuard, TaskbarDiagnostics, TaskbarSummary,
 };
 
 use thiserror::Error;
 use windows::core::w;
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -38,12 +39,14 @@ use windows::Win32::UI::Shell::{
     APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MSG,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, KillTimer,
+    LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MF_SEPARATOR, MF_STRING, MSG,
     PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_TIMER, WM_USER, WNDCLASSW,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_NULL, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -52,6 +55,11 @@ const WM_APPBAR_SHUTDOWN: u32 = WM_USER + 2;
 const WM_APPBAR_THEME_UPDATED: u32 = WM_USER + 3;
 const CLOCK_TIMER_ID: usize = 1;
 const CLOCK_INTERVAL_MS: u32 = 1000;
+
+const MENU_ID_TOGGLE_DOCK: usize = 1001;
+const MENU_ID_CREATE_TOP_BAR: usize = 1002;
+const MENU_ID_CREATE_BOTTOM_BAR: usize = 1003;
+const MENU_ID_RESTORE_AND_EXIT: usize = 1004;
 
 /// Errores devueltos por las operaciones Win32 de Wlasma.
 #[derive(Debug, Error)]
@@ -208,10 +216,49 @@ impl AppBarThemeHandle {
     }
 }
 
+/// Acciones disponibles en el menú contextual estilo KDE Plasma de la barra.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    ToggleDockMode,
+    CreateTopBar,
+    CreateBottomBar,
+    RestoreTaskbarAndExit,
+}
+
+fn menu_id_to_action(id: usize) -> Option<ContextMenuAction> {
+    match id {
+        MENU_ID_TOGGLE_DOCK => Some(ContextMenuAction::ToggleDockMode),
+        MENU_ID_CREATE_TOP_BAR => Some(ContextMenuAction::CreateTopBar),
+        MENU_ID_CREATE_BOTTOM_BAR => Some(ContextMenuAction::CreateBottomBar),
+        MENU_ID_RESTORE_AND_EXIT => Some(ContextMenuAction::RestoreTaskbarAndExit),
+        _ => None,
+    }
+}
+
+/// Manejador seguro entre hilos (`Send + Sync`) para sincronizar el modo bar/dock del menú contextual.
+#[derive(Clone)]
+pub struct AppBarPanelHandle {
+    is_dock_mode: Arc<AtomicBool>,
+}
+
+impl AppBarPanelHandle {
+    pub fn set_dock_mode(&self, is_dock: bool) {
+        self.is_dock_mode.store(is_dock, Ordering::SeqCst);
+    }
+
+    pub fn is_dock_mode(&self) -> bool {
+        self.is_dock_mode.load(Ordering::SeqCst)
+    }
+}
+
+type ContextMenuHandler = Arc<dyn Fn(ContextMenuAction) + Send + Sync>;
+
 struct WindowSharedState {
     style: Arc<Mutex<BarThemeStyle>>,
     edge: AppBarEdge,
     mode: WorkAreaMode,
+    is_dock_mode: Arc<AtomicBool>,
+    context_menu_handler: Arc<Mutex<Option<ContextMenuHandler>>>,
 }
 
 /// Modo de reserva de área de trabajo de `AppBarWindow`.
@@ -271,6 +318,8 @@ pub struct AppBarWindow {
     hwnd_raw: Arc<AtomicIsize>,
     shutdown_requested: Arc<AtomicBool>,
     style: Arc<Mutex<BarThemeStyle>>,
+    is_dock_mode: Arc<AtomicBool>,
+    context_menu_handler: Arc<Mutex<Option<ContextMenuHandler>>>,
     state_ptr: *mut WindowSharedState,
     edge: AppBarEdge,
     rect: WorkAreaRect,
@@ -319,10 +368,14 @@ impl AppBarWindow {
 
         let style_snapshot = initial_style.clone();
         let style = Arc::new(Mutex::new(initial_style));
+        let is_dock_mode = Arc::new(AtomicBool::new(false));
+        let context_menu_handler = Arc::new(Mutex::new(None));
         let state_ptr = Box::into_raw(Box::new(WindowSharedState {
             style: Arc::clone(&style),
             edge,
             mode,
+            is_dock_mode: Arc::clone(&is_dock_mode),
+            context_menu_handler: Arc::clone(&context_menu_handler),
         }));
 
         // SAFETY: Se adjunta `state_ptr` al `HWND` (UpdateLayeredWindow maneja alfa por píxel).
@@ -330,7 +383,7 @@ impl AppBarWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         }
 
-        let (rect, desktop_workarea, appbar_registered) = match mode {
+        let (rect, desktop_workarea, appbar_registered, prev_workarea) = match mode {
             WorkAreaMode::AppBar => {
                 let mut abd = APPBARDATA {
                     cbSize: size_of::<APPBARDATA>() as u32,
@@ -386,9 +439,10 @@ impl AppBarWindow {
                     right: abd.rc.right,
                     bottom: abd.rc.bottom,
                 };
-                (bar_rect, None, true)
+                (bar_rect, None, true, None)
             }
             WorkAreaMode::ExclusiveEdge => {
+                let prev_wa = get_system_workarea().ok();
                 let (bar_rect, desktop_wa) =
                     compute_exclusive_rects(edge, screen_w, screen_h, height_px);
                 if let Err(err) = set_system_workarea(desktop_wa) {
@@ -400,7 +454,7 @@ impl AppBarWindow {
                     }
                     return Err(err);
                 }
-                (bar_rect, Some(desktop_wa), false)
+                (bar_rect, Some(desktop_wa), false, prev_wa)
             }
         };
 
@@ -417,6 +471,10 @@ impl AppBarWindow {
             )
         };
         if let Err(err) = pos_result {
+            if let Some(prev_wa) = prev_workarea {
+                let _ = set_system_workarea(prev_wa);
+                let _ = notify_workarea_change(true);
+            }
             // SAFETY: Rollback determinista si falla el posicionamiento.
             unsafe {
                 if appbar_registered {
@@ -451,6 +509,8 @@ impl AppBarWindow {
             hwnd_raw: Arc::new(AtomicIsize::new(hwnd.0 as isize)),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
             style,
+            is_dock_mode,
+            context_menu_handler,
             state_ptr,
             edge,
             rect,
@@ -487,6 +547,23 @@ impl AppBarWindow {
         AppBarThemeHandle {
             hwnd_raw: Arc::clone(&self.hwnd_raw),
             style: Arc::clone(&self.style),
+        }
+    }
+
+    /// Devuelve un manejador `Send + Sync` para reflejar el estado bar/dock en el menú contextual.
+    pub fn panel_handle(&self) -> AppBarPanelHandle {
+        AppBarPanelHandle {
+            is_dock_mode: Arc::clone(&self.is_dock_mode),
+        }
+    }
+
+    /// Registra el callback invocado cuando el usuario elige una opción del menú contextual.
+    pub fn set_context_menu_handler<F>(&self, handler: F)
+    where
+        F: Fn(ContextMenuAction) + Send + Sync + 'static,
+    {
+        if let Ok(mut slot) = self.context_menu_handler.lock() {
+            *slot = Some(Arc::new(handler));
         }
     }
 
@@ -657,6 +734,72 @@ unsafe extern "system" fn appbar_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            let (is_dock, handler) = {
+                let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                if raw == 0 {
+                    (false, None)
+                } else {
+                    let state = &*(raw as *const WindowSharedState);
+                    let is_dock = state.is_dock_mode.load(Ordering::SeqCst);
+                    let handler = state
+                        .context_menu_handler
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.clone());
+                    (is_dock, handler)
+                }
+            };
+
+            if let Ok(hmenu) = CreatePopupMenu() {
+                let toggle_label = if is_dock {
+                    w!("Convertir en Barra")
+                } else {
+                    w!("Convertir en Dock")
+                };
+                let _ = AppendMenuW(hmenu, MF_STRING, MENU_ID_TOGGLE_DOCK, toggle_label);
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    MENU_ID_CREATE_TOP_BAR,
+                    w!("Nueva barra (Top)"),
+                );
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    MENU_ID_CREATE_BOTTOM_BAR,
+                    w!("Nueva barra (Bottom)"),
+                );
+                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+                let _ = AppendMenuW(
+                    hmenu,
+                    MF_STRING,
+                    MENU_ID_RESTORE_AND_EXIT,
+                    w!("Restaurar taskbar y salir"),
+                );
+
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = SetForegroundWindow(hwnd);
+                let selected = TrackPopupMenu(
+                    hmenu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
+                    pt.x,
+                    pt.y,
+                    None,
+                    hwnd,
+                    None,
+                );
+                let _ = DestroyMenu(hmenu);
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+
+                if let (Some(action), Some(cb)) = (menu_id_to_action(selected.0 as usize), handler)
+                {
+                    cb(action);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APPBAR_THEME_UPDATED => {
             let (style, edge, mode) = {
                 let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -679,24 +822,65 @@ unsafe extern "system" fn appbar_wnd_proc(
                 let cur_h = cur_rect.bottom - cur_rect.top;
                 if cur_h != style.bar_height_px {
                     if let Ok((screen_w, screen_h)) = query_primary_screen_size() {
-                        if mode == WorkAreaMode::ExclusiveEdge {
-                            let (bar_rect, desktop_wa) = compute_exclusive_rects(
-                                edge,
-                                screen_w,
-                                screen_h,
-                                style.bar_height_px,
-                            );
-                            let _ = set_system_workarea(desktop_wa);
-                            let _ = SetWindowPos(
-                                hwnd,
-                                Some(HWND_TOPMOST),
-                                bar_rect.left,
-                                bar_rect.top,
-                                bar_rect.width().max(1),
-                                bar_rect.height().max(1),
-                                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                            );
-                            let _ = notify_workarea_change(true);
+                        match mode {
+                            WorkAreaMode::ExclusiveEdge => {
+                                let (bar_rect, desktop_wa) = compute_exclusive_rects(
+                                    edge,
+                                    screen_w,
+                                    screen_h,
+                                    style.bar_height_px,
+                                );
+                                let _ = set_system_workarea(desktop_wa);
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    Some(HWND_TOPMOST),
+                                    bar_rect.left,
+                                    bar_rect.top,
+                                    bar_rect.width().max(1),
+                                    bar_rect.height().max(1),
+                                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                );
+                                let _ = notify_workarea_change(true);
+                            }
+                            WorkAreaMode::AppBar => {
+                                let mut abd = APPBARDATA {
+                                    cbSize: size_of::<APPBARDATA>() as u32,
+                                    hWnd: hwnd,
+                                    uEdge: edge.to_u32(),
+                                    rc: match edge {
+                                        AppBarEdge::Top => RECT {
+                                            left: 0,
+                                            top: 0,
+                                            right: screen_w,
+                                            bottom: style.bar_height_px,
+                                        },
+                                        AppBarEdge::Bottom => RECT {
+                                            left: 0,
+                                            top: (screen_h - style.bar_height_px).max(0),
+                                            right: screen_w,
+                                            bottom: screen_h,
+                                        },
+                                    },
+                                    ..Default::default()
+                                };
+                                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+                                match edge {
+                                    AppBarEdge::Top => abd.rc.bottom = abd.rc.top + style.bar_height_px,
+                                    AppBarEdge::Bottom => {
+                                        abd.rc.top = abd.rc.bottom - style.bar_height_px
+                                    }
+                                }
+                                SHAppBarMessage(ABM_SETPOS, &mut abd);
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    Some(HWND_TOPMOST),
+                                    abd.rc.left,
+                                    abd.rc.top,
+                                    (abd.rc.right - abd.rc.left).max(1),
+                                    (abd.rc.bottom - abd.rc.top).max(1),
+                                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                );
+                            }
                         }
                     }
                 }

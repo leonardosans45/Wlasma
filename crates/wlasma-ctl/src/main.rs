@@ -4,8 +4,9 @@
 
 use std::process::ExitCode;
 
-use wlasma_ipc::{default_pipe_name, send_command, ShellCommand, ShellResponse};
+use wlasma_ipc::{default_pipe_name, send_command, PanelMode, ShellCommand, ShellResponse};
 use wlasma_theme::{AeroProfile, KdeThemePackage};
+use wlasma_win32::{enable_dpi_awareness, inspect_taskbar_diagnostics};
 
 enum CliAction {
     Ipc {
@@ -16,13 +17,20 @@ enum CliAction {
         path: String,
         profile: Option<AeroProfile>,
     },
+    Doctor {
+        pipe_name: String,
+    },
 }
 
 fn print_usage() {
     println!("Uso:");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] doctor|status");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] ping");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] launch <target>");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] switch-theme <ruta_carpeta> [--profile light|dark]");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] list-panels");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] create-panel <top|bottom> [--mode bar|dock] [--id <panel_id>]");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] set-panel-mode <panel_id> <bar|dock>");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] shutdown");
     println!("  wlasma-ctl inspect-theme <ruta_carpeta> [--profile light|dark]");
 }
@@ -31,6 +39,8 @@ fn parse_args() -> Result<Option<CliAction>, String> {
     let mut args = std::env::args().skip(1);
     let mut pipe_name = default_pipe_name();
     let mut profile: Option<AeroProfile> = None;
+    let mut panel_mode: Option<PanelMode> = None;
+    let mut panel_id: Option<String> = None;
     let mut positional = Vec::new();
 
     while let Some(arg) = args.next() {
@@ -46,6 +56,18 @@ fn parse_args() -> Result<Option<CliAction>, String> {
                     .ok_or_else(|| "falta el valor después de --profile".to_string())?;
                 profile = Some(raw.parse::<AeroProfile>()?);
             }
+            "--mode" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "falta el valor después de --mode".to_string())?;
+                panel_mode = Some(raw.parse::<PanelMode>()?);
+            }
+            "--id" => {
+                panel_id = Some(
+                    args.next()
+                        .ok_or_else(|| "falta el valor después de --id".to_string())?,
+                );
+            }
             "-h" | "--help" => {
                 print_usage();
                 return Ok(None);
@@ -57,12 +79,13 @@ fn parse_args() -> Result<Option<CliAction>, String> {
     let Some(subcommand) = positional.first().map(String::as_str) else {
         print_usage();
         return Err(
-            "falta un subcomando (ping | launch | switch-theme | shutdown | inspect-theme)"
+            "falta un subcomando (doctor | ping | launch | switch-theme | list-panels | create-panel | set-panel-mode | shutdown | inspect-theme)"
                 .to_string(),
         );
     };
 
     match subcommand {
+        "doctor" | "status" if positional.len() == 1 => Ok(Some(CliAction::Doctor { pipe_name })),
         "ping" if positional.len() == 1 => Ok(Some(CliAction::Ipc {
             pipe_name,
             command: ShellCommand::Ping,
@@ -80,6 +103,28 @@ fn parse_args() -> Result<Option<CliAction>, String> {
                 profile: profile.map(|p| p.to_string()),
             },
         })),
+        "list-panels" if positional.len() == 1 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::ListPanels,
+        })),
+        "create-panel" if positional.len() == 2 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::CreatePanel {
+                panel_id,
+                edge: positional[1].clone(),
+                mode: panel_mode.unwrap_or(PanelMode::Bar),
+            },
+        })),
+        "set-panel-mode" if positional.len() == 3 => {
+            let mode = positional[2].parse::<PanelMode>()?;
+            Ok(Some(CliAction::Ipc {
+                pipe_name,
+                command: ShellCommand::SetPanelMode {
+                    panel_id: positional[1].clone(),
+                    mode,
+                },
+            }))
+        }
         "shutdown" if positional.len() == 1 => Ok(Some(CliAction::Ipc {
             pipe_name,
             command: ShellCommand::Shutdown,
@@ -94,11 +139,71 @@ fn parse_args() -> Result<Option<CliAction>, String> {
         "switch-theme" => {
             Err("uso: wlasma-ctl switch-theme <ruta_carpeta> [--profile light|dark]".to_string())
         }
+        "create-panel" => Err(
+            "uso: wlasma-ctl create-panel <top|bottom> [--mode bar|dock] [--id <panel_id>]"
+                .to_string(),
+        ),
+        "set-panel-mode" => Err("uso: wlasma-ctl set-panel-mode <panel_id> <bar|dock>".to_string()),
         "inspect-theme" | "validate-theme" => {
             Err("uso: wlasma-ctl inspect-theme <ruta_carpeta> [--profile light|dark]".to_string())
         }
         other => Err(format!("subcomando o argumentos inválidos: {other}")),
     }
+}
+
+fn run_doctor(pipe_name: &str) -> ExitCode {
+    enable_dpi_awareness();
+    let diag = inspect_taskbar_diagnostics();
+
+    println!("[wlasma-ctl doctor]");
+    println!(
+        "Shell_TrayWnd: encontrada={}, visible={}",
+        if diag.primary_found { "sí" } else { "no" },
+        if diag.primary_visible { "sí" } else { "no" }
+    );
+    println!(
+        "Shell_SecondaryTrayWnd: total={}, visibles={}",
+        diag.secondary_count, diag.secondary_visible_count
+    );
+    match diag.current_workarea {
+        Some(rect) => println!("Workarea actual (SPI_GETWORKAREA): {rect}"),
+        None => println!("Workarea actual (SPI_GETWORKAREA): (no disponible)"),
+    }
+    match diag.backup_workarea {
+        Some(rect) => println!(
+            "Respaldo de workarea: presente ({rect}) en {}",
+            diag.backup_path.display()
+        ),
+        None => println!(
+            "Respaldo de workarea: ninguno ({})",
+            diag.backup_path.display()
+        ),
+    }
+
+    match send_command(pipe_name, &ShellCommand::Ping) {
+        Ok(ShellResponse::Pong) => {
+            println!("Named Pipe ({pipe_name}): Activo (Pong)");
+            if let Ok(ShellResponse::Panels { panels }) =
+                send_command(pipe_name, &ShellCommand::ListPanels)
+            {
+                println!("Paneles registrados: {}", panels.len());
+                for p in panels {
+                    println!(
+                        "  - {} (edge={}, mode={}, height={}px)",
+                        p.panel_id, p.edge, p.mode, p.height_px
+                    );
+                }
+            }
+        }
+        Ok(other) => {
+            println!("Named Pipe ({pipe_name}): respuesta inesperada ({other:?})");
+        }
+        Err(err) => {
+            println!("Named Pipe ({pipe_name}): Inactivo ({err})");
+        }
+    }
+
+    ExitCode::SUCCESS
 }
 
 fn run_inspect_theme(path: &str, profile: Option<AeroProfile>) -> ExitCode {
@@ -169,6 +274,7 @@ fn main() -> ExitCode {
     };
 
     match action {
+        CliAction::Doctor { pipe_name } => run_doctor(&pipe_name),
         CliAction::InspectTheme { path, profile } => run_inspect_theme(&path, profile),
         CliAction::Ipc { pipe_name, command } => match send_command(&pipe_name, &command) {
             Ok(ShellResponse::Pong) => {
@@ -181,6 +287,26 @@ fn main() -> ExitCode {
             }
             Ok(ShellResponse::ThemeSwitched { name, profile }) => {
                 println!("ThemeSwitched: {name} ({profile})");
+                ExitCode::SUCCESS
+            }
+            Ok(ShellResponse::PanelCreated { panel }) => {
+                println!(
+                    "PanelCreated: {} (edge={}, mode={}, height={}px)",
+                    panel.panel_id, panel.edge, panel.mode, panel.height_px
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(ShellResponse::PanelModeUpdated { panel_id, mode }) => {
+                println!("PanelModeUpdated: {panel_id} -> {mode}");
+                ExitCode::SUCCESS
+            }
+            Ok(ShellResponse::Panels { panels }) => {
+                for p in panels {
+                    println!(
+                        "{} (edge={}, mode={}, height={}px)",
+                        p.panel_id, p.edge, p.mode, p.height_px
+                    );
+                }
                 ExitCode::SUCCESS
             }
             Ok(ShellResponse::ShuttingDown) => {

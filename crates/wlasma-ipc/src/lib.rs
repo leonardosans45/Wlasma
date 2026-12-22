@@ -2,8 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
+use std::str::FromStr;
 use std::thread;
 use std::time::Duration;
 
@@ -49,6 +51,47 @@ pub enum IpcError {
     Io(#[from] std::io::Error),
 }
 
+/// Modo de comportamiento de un panel/barra de Wlasma.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PanelMode {
+    /// Barra acoplada al borde de pantalla que reserva workarea.
+    #[default]
+    Bar,
+    /// Modo dock (base arquitectónica para Hito 4C).
+    Dock,
+}
+
+impl fmt::Display for PanelMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PanelMode::Bar => write!(f, "bar"),
+            PanelMode::Dock => write!(f, "dock"),
+        }
+    }
+}
+
+impl FromStr for PanelMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bar" => Ok(PanelMode::Bar),
+            "dock" => Ok(PanelMode::Dock),
+            other => Err(format!("modo de panel inválido '{other}' (usa 'bar' o 'dock')")),
+        }
+    }
+}
+
+/// Información serializable de un panel registrado en `wlasma-session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelInfo {
+    pub panel_id: String,
+    pub edge: String,
+    pub mode: PanelMode,
+    pub height_px: i32,
+}
+
 /// Comandos que los módulos o `wlasma-ctl` pueden enviar al proceso de sesión.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -63,6 +106,18 @@ pub enum ShellCommand {
         #[serde(default)]
         profile: Option<String>,
     },
+    /// Registro base de un nuevo panel (preparación multi-barra).
+    CreatePanel {
+        #[serde(default)]
+        panel_id: Option<String>,
+        edge: String,
+        #[serde(default)]
+        mode: PanelMode,
+    },
+    /// Cambio de modo (`bar` / `dock`) para un panel existente.
+    SetPanelMode { panel_id: String, mode: PanelMode },
+    /// Lista todos los paneles registrados en la sesión.
+    ListPanels,
     /// Solicitud de cierre limpio de la sesión de Wlasma.
     Shutdown,
 }
@@ -77,6 +132,12 @@ pub enum ShellResponse {
     Launched { target: String },
     /// Confirmación de cambio de tema en caliente.
     ThemeSwitched { name: String, profile: String },
+    /// Confirmación de registro de un nuevo panel.
+    PanelCreated { panel: PanelInfo },
+    /// Confirmación de cambio de modo de un panel.
+    PanelModeUpdated { panel_id: String, mode: PanelMode },
+    /// Lista de paneles registrados en la sesión.
+    Panels { panels: Vec<PanelInfo> },
     /// Confirmación de inicio de cierre limpio de la sesión.
     ShuttingDown,
     /// Error al procesar o ejecutar un comando.
@@ -181,7 +242,7 @@ fn open_pipe_with_retry(pipe_name: &str) -> Result<std::fs::File, IpcError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_pipe_name, IpcError, ShellCommand, ShellResponse};
+    use super::{default_pipe_name, IpcError, PanelInfo, PanelMode, ShellCommand, ShellResponse};
 
     #[test]
     fn roundtrip_commands_jsonl() {
@@ -194,6 +255,16 @@ mod tests {
                 path: r"C:\themes\XenDark".to_string(),
                 profile: Some("dark".to_string()),
             },
+            ShellCommand::CreatePanel {
+                panel_id: Some("panel-2".to_string()),
+                edge: "bottom".to_string(),
+                mode: PanelMode::Dock,
+            },
+            ShellCommand::SetPanelMode {
+                panel_id: "panel-1".to_string(),
+                mode: PanelMode::Dock,
+            },
+            ShellCommand::ListPanels,
             ShellCommand::Shutdown,
         ];
 
@@ -206,7 +277,27 @@ mod tests {
     }
 
     #[test]
+    fn create_panel_defaults_id_and_mode() {
+        let decoded = ShellCommand::from_jsonl(r#"{"type":"create_panel","edge":"bottom"}"#)
+            .expect("deserialización con defaults válida");
+        assert_eq!(
+            decoded,
+            ShellCommand::CreatePanel {
+                panel_id: None,
+                edge: "bottom".to_string(),
+                mode: PanelMode::Bar,
+            }
+        );
+    }
+
+    #[test]
     fn roundtrip_responses_jsonl_with_crlf() {
+        let sample_panel = PanelInfo {
+            panel_id: "panel-1".to_string(),
+            edge: "top".to_string(),
+            mode: PanelMode::Bar,
+            height_px: 40,
+        };
         let cases = [
             ShellResponse::Pong,
             ShellResponse::Launched {
@@ -215,6 +306,16 @@ mod tests {
             ShellResponse::ThemeSwitched {
                 name: "Xen Dark".to_string(),
                 profile: "DarkAero".to_string(),
+            },
+            ShellResponse::PanelCreated {
+                panel: sample_panel.clone(),
+            },
+            ShellResponse::PanelModeUpdated {
+                panel_id: "panel-1".to_string(),
+                mode: PanelMode::Dock,
+            },
+            ShellResponse::Panels {
+                panels: vec![sample_panel],
             },
             ShellResponse::ShuttingDown,
             ShellResponse::Error {

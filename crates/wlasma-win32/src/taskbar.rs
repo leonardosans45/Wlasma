@@ -34,6 +34,55 @@ pub struct TaskbarSummary {
     pub secondary_count: usize,
 }
 
+/// Diagnóstico actual de las barras de tareas nativas y del workarea del sistema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskbarDiagnostics {
+    pub primary_found: bool,
+    pub primary_visible: bool,
+    pub secondary_count: usize,
+    pub secondary_visible_count: usize,
+    pub current_workarea: Option<WorkAreaRect>,
+    pub backup_workarea: Option<WorkAreaRect>,
+    pub backup_path: PathBuf,
+}
+
+/// Inspecciona el estado actual de `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, `SPI_GETWORKAREA`
+/// y el archivo temporal de respaldo del workarea (operación de solo lectura).
+pub fn inspect_taskbar_diagnostics() -> TaskbarDiagnostics {
+    let (primary, secondaries) = find_native_taskbars();
+    let (primary_found, primary_visible) = match primary {
+        // SAFETY: `hwnd` es el handle recién obtenido de `Shell_TrayWnd`.
+        Some(hwnd) => (true, unsafe { IsWindowVisible(hwnd).as_bool() }),
+        None => (false, false),
+    };
+    let secondary_visible_count = secondaries
+        .iter()
+        // SAFETY: cada `hwnd` es un handle recién obtenido de `Shell_SecondaryTrayWnd`.
+        .filter(|hwnd| unsafe { IsWindowVisible(**hwnd).as_bool() })
+        .count();
+
+    TaskbarDiagnostics {
+        primary_found,
+        primary_visible,
+        secondary_count: secondaries.len(),
+        secondary_visible_count,
+        current_workarea: get_system_workarea().ok(),
+        backup_workarea: read_workarea_backup(),
+        backup_path: workarea_backup_path(),
+    }
+}
+
+fn resolve_backup_workarea(
+    existing_backup: Option<WorkAreaRect>,
+    current_workarea: Option<WorkAreaRect>,
+) -> (Option<WorkAreaRect>, bool) {
+    if existing_backup.is_some() {
+        (existing_backup, false)
+    } else {
+        (current_workarea, current_workarea.is_some())
+    }
+}
+
 impl TaskbarSummary {
     /// Total de barras de tareas afectadas (principal + secundarias multimonitor).
     pub fn total(&self) -> usize {
@@ -267,11 +316,21 @@ pub struct NativeTaskbarGuard {
 }
 
 impl NativeTaskbarGuard {
-    /// Respalda el workarea actual, oculta la taskbar nativa y garantiza la restauración en `Drop`.
+    /// Respalda el workarea actual (sin sobrescribir un respaldo válido previo),
+    /// oculta la taskbar nativa y garantiza la restauración en `Drop`.
     pub fn acquire() -> Self {
-        let original_workarea = get_system_workarea().ok();
-        if let Some(orig) = original_workarea {
-            write_workarea_backup(orig);
+        let existing_backup = read_workarea_backup();
+        let current_workarea = if existing_backup.is_some() {
+            None
+        } else {
+            get_system_workarea().ok()
+        };
+        let (original_workarea, should_write) =
+            resolve_backup_workarea(existing_backup, current_workarea);
+        if should_write {
+            if let Some(orig) = original_workarea {
+                write_workarea_backup(orig);
+            }
         }
         let hidden_summary = hide_native_taskbar();
         Self {
@@ -298,7 +357,8 @@ impl NativeTaskbarGuard {
         }
         self.active = false;
 
-        let restored_workarea = self.original_workarea.and_then(|orig| {
+        let target_workarea = self.original_workarea.or_else(read_workarea_backup);
+        let restored_workarea = target_workarea.and_then(|orig| {
             if set_system_workarea(orig).is_ok() {
                 clear_workarea_backup();
                 Some(orig)
@@ -406,7 +466,8 @@ mod tests {
     use std::cell::Cell;
 
     use super::{
-        compute_refit_rect, format_workarea_backup, parse_workarea_backup, TaskbarSummary,
+        compute_refit_rect, format_workarea_backup, parse_workarea_backup,
+        resolve_backup_workarea, TaskbarSummary,
     };
     use crate::WorkAreaRect;
 
@@ -510,5 +571,31 @@ mod tests {
             assert!(!guard.restore_now());
         }
         assert_eq!(calls2.get(), 1);
+    }
+
+    #[test]
+    fn existing_workarea_backup_is_preserved_without_overwrite() {
+        let original = WorkAreaRect {
+            left: 0,
+            top: 60,
+            right: 1920,
+            bottom: 1080,
+        };
+        let modified = WorkAreaRect {
+            left: 0,
+            top: 50,
+            right: 1920,
+            bottom: 1080,
+        };
+
+        assert_eq!(
+            resolve_backup_workarea(Some(original), Some(modified)),
+            (Some(original), false)
+        );
+        assert_eq!(
+            resolve_backup_workarea(None, Some(modified)),
+            (Some(modified), true)
+        );
+        assert_eq!(resolve_backup_workarea(None, None), (None, false));
     }
 }

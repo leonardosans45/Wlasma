@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 wlasma-ipc = { path = "../wlasma-ipc" }
 wlasma-theme = { path = "../wlasma-theme" }
+wlasma-win32 = { path = "../wlasma-win32" }

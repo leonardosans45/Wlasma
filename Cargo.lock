@@ -671,6 +671,7 @@ version = "0.1.0"
 dependencies = [
  "wlasma-ipc",
  "wlasma-theme",
+ "wlasma-win32",
 ]
 
 [[package]]

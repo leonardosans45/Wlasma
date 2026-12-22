@@ -4,20 +4,24 @@
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-use wlasma_ipc::{default_pipe_name, ShellCommand, ShellResponse};
+use wlasma_ipc::{default_pipe_name, PanelInfo, PanelMode, ShellCommand, ShellResponse};
 use wlasma_theme::{
     AeroPaletteTokens, AeroProfile, FrameBorders, KdeThemePackage, PanelEdge, RgbaColor,
     ThemeSurfaceMetrics,
 };
 use wlasma_win32::{
     enable_dpi_awareness, primary_screen_width, restore_native_taskbar_and_workarea,
-    scale_for_system_dpi, serve_named_pipe, wake_named_pipe, AppBarEdge, AppBarShutdownHandle,
-    AppBarThemeHandle, AppBarWindow, BarColor, BarThemeStyle, NativeTaskbarGuard, WorkAreaMode,
-    BRAND_ITEM_WIDTH_PX, CLOCK_ITEM_WIDTH_PX,
+    scale_for_system_dpi, serve_named_pipe, wake_named_pipe, AppBarEdge, AppBarPanelHandle,
+    AppBarShutdownHandle, AppBarThemeHandle, AppBarWindow, BarColor, BarThemeStyle,
+    ContextMenuAction, NativeTaskbarGuard, WorkAreaMode, BRAND_ITEM_WIDTH_PX, CLOCK_ITEM_WIDTH_PX,
 };
+
+type PanelRegistry = Arc<Mutex<Vec<PanelInfo>>>;
+
+const PRIMARY_PANEL_ID: &str = "panel-1";
 
 const DEFAULT_BAR_EDGE: AppBarEdge = AppBarEdge::Top;
 const DEFAULT_BAR_HEIGHT_PX: i32 = 40;
@@ -179,12 +183,88 @@ fn load_bar_style(
     }
 }
 
+fn register_panel(
+    registry: &PanelRegistry,
+    panel_id: Option<String>,
+    edge: &str,
+    mode: PanelMode,
+    height_px: i32,
+) -> Result<PanelInfo, String> {
+    let normalized_edge = match edge.trim().to_ascii_lowercase().as_str() {
+        "top" => "top".to_string(),
+        "bottom" => "bottom".to_string(),
+        other => {
+            return Err(format!(
+                "borde de panel inválido '{other}' (usa 'top' o 'bottom')"
+            ))
+        }
+    };
+
+    let mut panels = registry
+        .lock()
+        .map_err(|_| "no se pudo bloquear el registro de paneles".to_string())?;
+
+    let id = match panel_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("el panel_id no puede estar vacío".to_string());
+            }
+            if panels.iter().any(|p| p.panel_id == trimmed) {
+                return Err(format!("ya existe un panel con id '{trimmed}'"));
+            }
+            trimmed.to_string()
+        }
+        None => {
+            let mut idx = panels.len() + 1;
+            loop {
+                let candidate = format!("panel-{idx}");
+                if !panels.iter().any(|p| p.panel_id == candidate) {
+                    break candidate;
+                }
+                idx += 1;
+            }
+        }
+    };
+
+    let panel = PanelInfo {
+        panel_id: id,
+        edge: normalized_edge,
+        mode,
+        height_px,
+    };
+    panels.push(panel.clone());
+    Ok(panel)
+}
+
+fn update_panel_mode(
+    registry: &PanelRegistry,
+    panel_handle: &AppBarPanelHandle,
+    panel_id: &str,
+    mode: PanelMode,
+) -> Result<PanelMode, String> {
+    let mut panels = registry
+        .lock()
+        .map_err(|_| "no se pudo bloquear el registro de paneles".to_string())?;
+    let Some(panel) = panels.iter_mut().find(|p| p.panel_id == panel_id) else {
+        return Err(format!("no existe un panel con id '{panel_id}'"));
+    };
+    panel.mode = mode;
+    if panel_id == PRIMARY_PANEL_ID {
+        panel_handle.set_dock_mode(mode == PanelMode::Dock);
+    }
+    Ok(mode)
+}
+
 fn handle_ipc_line(
     line: &str,
     screen_w: i32,
+    default_height_px: i32,
     stop_flag: &Arc<AtomicBool>,
     shutdown_handle: &AppBarShutdownHandle,
     theme_handle: &AppBarThemeHandle,
+    panel_handle: &AppBarPanelHandle,
+    panel_registry: &PanelRegistry,
 ) -> String {
     let response = match ShellCommand::from_jsonl(line) {
         Ok(ShellCommand::Ping) => ShellResponse::Pong,
@@ -222,6 +302,13 @@ fn handle_ipc_line(
                         style.brand_item_rgba_premul.is_some(),
                         surface.panel_opacity
                     );
+                    if let Ok(mut panels) = panel_registry.lock() {
+                        if let Some(primary) =
+                            panels.iter_mut().find(|p| p.panel_id == PRIMARY_PANEL_ID)
+                        {
+                            primary.height_px = style.bar_height_px;
+                        }
+                    }
                     theme_handle.update_theme(style);
                     ShellResponse::ThemeSwitched {
                         name,
@@ -233,6 +320,41 @@ fn handle_ipc_line(
                     ShellResponse::Error { message: err }
                 }
             }
+        }
+        Ok(ShellCommand::CreatePanel {
+            panel_id,
+            edge,
+            mode,
+        }) => match register_panel(panel_registry, panel_id, &edge, mode, default_height_px) {
+            Ok(panel) => {
+                println!(
+                    "[wlasma-session] IPC CreatePanel (registro base multi-barra): id={}, edge={}, mode={}, height={}px",
+                    panel.panel_id, panel.edge, panel.mode, panel.height_px
+                );
+                ShellResponse::PanelCreated { panel }
+            }
+            Err(message) => ShellResponse::Error { message },
+        },
+        Ok(ShellCommand::SetPanelMode { panel_id, mode }) => {
+            match update_panel_mode(panel_registry, panel_handle, &panel_id, mode) {
+                Ok(updated) => {
+                    println!(
+                        "[wlasma-session] IPC SetPanelMode: {panel_id} -> mode={updated} (base para Hito 4C)"
+                    );
+                    ShellResponse::PanelModeUpdated {
+                        panel_id,
+                        mode: updated,
+                    }
+                }
+                Err(message) => ShellResponse::Error { message },
+            }
+        }
+        Ok(ShellCommand::ListPanels) => {
+            let panels = panel_registry
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            ShellResponse::Panels { panels }
         }
         Ok(ShellCommand::Shutdown) => {
             println!("[wlasma-session] IPC Shutdown recibido. Cerrando sesión...");
@@ -302,7 +424,13 @@ fn main() -> ExitCode {
         surface.panel_opacity
     );
 
-    let mut taskbar_guard = if config.hide_taskbar {
+    let shared_guard: Arc<Mutex<Option<NativeTaskbarGuard>>> = if config.hide_taskbar {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = restore_native_taskbar_and_workarea();
+            prev_hook(info);
+        }));
+
         let guard = NativeTaskbarGuard::acquire();
         if let Some(orig) = guard.original_workarea() {
             println!("[wlasma-session] Workarea original respaldado: {orig}");
@@ -311,9 +439,9 @@ fn main() -> ExitCode {
             "[wlasma-session] Barra de tareas nativa oculta ({}). Se restaurará automáticamente al salir.",
             guard.summary()
         );
-        Some(guard)
+        Arc::new(Mutex::new(Some(guard)))
     } else {
-        None
+        Arc::new(Mutex::new(None))
     };
 
     let workarea_mode = if config.hide_taskbar {
@@ -348,21 +476,91 @@ fn main() -> ExitCode {
         println!("[wlasma-session] Workarea de escritorio aplicado (SPI_SETWORKAREA): {wa}");
     }
     println!("[wlasma-session] Named Pipe IPC escuchando en: {pipe_name}");
-    println!("[wlasma-session] Usa `wlasma-ctl shutdown` o Ctrl+C para salir limpiamente.");
+    println!("[wlasma-session] Usa `wlasma-ctl shutdown`, clic derecho o Ctrl+C para salir limpiamente.");
+
+    let panel_registry: PanelRegistry = Arc::new(Mutex::new(vec![PanelInfo {
+        panel_id: PRIMARY_PANEL_ID.to_string(),
+        edge: "top".to_string(),
+        mode: PanelMode::Bar,
+        height_px: bar_height_px,
+    }]));
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let appbar_shutdown = appbar.shutdown_handle();
     let appbar_theme = appbar.theme_handle();
+    let appbar_panel = appbar.panel_handle();
+
+    {
+        let menu_stop = Arc::clone(&stop_flag);
+        let menu_shutdown = appbar_shutdown.clone();
+        let menu_pipe = pipe_name.clone();
+        let menu_panel = appbar_panel.clone();
+        let menu_registry = Arc::clone(&panel_registry);
+        appbar.set_context_menu_handler(move |action| match action {
+            ContextMenuAction::ToggleDockMode => {
+                let next_mode = if menu_panel.is_dock_mode() {
+                    PanelMode::Bar
+                } else {
+                    PanelMode::Dock
+                };
+                match update_panel_mode(&menu_registry, &menu_panel, PRIMARY_PANEL_ID, next_mode) {
+                    Ok(updated) => println!(
+                        "[wlasma-session] Menú contextual: {PRIMARY_PANEL_ID} -> mode={updated} (base para Hito 4C)"
+                    ),
+                    Err(err) => eprintln!("[wlasma-session] Menú contextual falló: {err}"),
+                }
+            }
+            ContextMenuAction::CreateTopBar => {
+                match register_panel(&menu_registry, None, "top", PanelMode::Bar, bar_height_px) {
+                    Ok(panel) => println!(
+                        "[wlasma-session] Menú contextual: nueva barra registrada (stub) id={}, edge={}, mode={}",
+                        panel.panel_id, panel.edge, panel.mode
+                    ),
+                    Err(err) => eprintln!("[wlasma-session] Menú contextual falló: {err}"),
+                }
+            }
+            ContextMenuAction::CreateBottomBar => {
+                match register_panel(&menu_registry, None, "bottom", PanelMode::Bar, bar_height_px)
+                {
+                    Ok(panel) => println!(
+                        "[wlasma-session] Menú contextual: nueva barra registrada (stub) id={}, edge={}, mode={}",
+                        panel.panel_id, panel.edge, panel.mode
+                    ),
+                    Err(err) => eprintln!("[wlasma-session] Menú contextual falló: {err}"),
+                }
+            }
+            ContextMenuAction::RestoreTaskbarAndExit => {
+                println!(
+                    "[wlasma-session] Menú contextual: Restaurar taskbar y salir solicitado."
+                );
+                menu_stop.store(true, Ordering::SeqCst);
+                menu_shutdown.request_shutdown();
+                wake_named_pipe(&menu_pipe);
+            }
+        });
+    }
 
     {
         let ctrlc_stop = Arc::clone(&stop_flag);
         let ctrlc_shutdown = appbar_shutdown.clone();
         let ctrlc_pipe = pipe_name.clone();
+        let ctrlc_guard = Arc::clone(&shared_guard);
         if let Err(err) = ctrlc::set_handler(move || {
-            eprintln!("\n[wlasma-session] Señal de cierre recibida (Ctrl+C). Liberando AppBar...");
+            eprintln!("\n[wlasma-session] Señal de cierre recibida (Ctrl+C / cierre de consola). Restaurando...");
             ctrlc_stop.store(true, Ordering::SeqCst);
             ctrlc_shutdown.request_shutdown();
             wake_named_pipe(&ctrlc_pipe);
+            // Restauración inmediata e idempotente para cubrir `CTRL_CLOSE_EVENT`.
+            if let Ok(mut slot) = ctrlc_guard.lock() {
+                if let Some(mut guard) = slot.take() {
+                    if let Some((restored_wa, summary)) = guard.restore_now() {
+                        if let Some(rect) = restored_wa {
+                            eprintln!("[wlasma-session] Workarea original restaurado: {rect}");
+                        }
+                        eprintln!("[wlasma-session] Barra de tareas nativa restaurada ({summary}).");
+                    }
+                }
+            }
         }) {
             eprintln!("[wlasma-session] Error al instalar el manejador Ctrl+C: {err}");
             return ExitCode::FAILURE;
@@ -372,12 +570,22 @@ fn main() -> ExitCode {
     let server_pipe = pipe_name.clone();
     let server_stop = Arc::clone(&stop_flag);
     let server_shutdown = appbar_shutdown.clone();
+    let server_registry = Arc::clone(&panel_registry);
     let ipc_thread = match thread::Builder::new()
         .name("wlasma-ipc-server".to_string())
         .spawn(move || {
             let handler_stop = Arc::clone(&server_stop);
             if let Err(err) = serve_named_pipe(&server_pipe, server_stop, move |line| {
-                handle_ipc_line(line, screen_w, &handler_stop, &server_shutdown, &appbar_theme)
+                handle_ipc_line(
+                    line,
+                    screen_w,
+                    bar_height_px,
+                    &handler_stop,
+                    &server_shutdown,
+                    &appbar_theme,
+                    &appbar_panel,
+                    &server_registry,
+                )
             }) {
                 eprintln!("[wlasma-session] Error en servidor Named Pipe: {err}");
             }
@@ -397,12 +605,14 @@ fn main() -> ExitCode {
 
     drop(appbar);
 
-    if let Some(mut guard) = taskbar_guard.take() {
-        if let Some((restored_wa, summary)) = guard.restore_now() {
-            if let Some(rect) = restored_wa {
-                println!("[wlasma-session] Workarea original restaurado: {rect}");
+    if let Ok(mut slot) = shared_guard.lock() {
+        if let Some(mut guard) = slot.take() {
+            if let Some((restored_wa, summary)) = guard.restore_now() {
+                if let Some(rect) = restored_wa {
+                    println!("[wlasma-session] Workarea original restaurado: {rect}");
+                }
+                println!("[wlasma-session] Barra de tareas nativa restaurada ({summary}).");
             }
-            println!("[wlasma-session] Barra de tareas nativa restaurada ({summary}).");
         }
     }
 
