@@ -22,6 +22,7 @@ fn print_usage() {
     println!("Uso:");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] ping");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] launch <target>");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] switch-theme <ruta_carpeta> [--profile light|dark]");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] shutdown");
     println!("  wlasma-ctl inspect-theme <ruta_carpeta> [--profile light|dark]");
 }
@@ -55,7 +56,10 @@ fn parse_args() -> Result<Option<CliAction>, String> {
 
     let Some(subcommand) = positional.first().map(String::as_str) else {
         print_usage();
-        return Err("falta un subcomando (ping | launch | shutdown | inspect-theme)".to_string());
+        return Err(
+            "falta un subcomando (ping | launch | switch-theme | shutdown | inspect-theme)"
+                .to_string(),
+        );
     };
 
     match subcommand {
@@ -69,6 +73,13 @@ fn parse_args() -> Result<Option<CliAction>, String> {
                 target: positional[1..].join(" "),
             },
         })),
+        "switch-theme" if positional.len() >= 2 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::SwitchTheme {
+                path: positional[1..].join(" "),
+                profile: profile.map(|p| p.to_string()),
+            },
+        })),
         "shutdown" if positional.len() == 1 => Ok(Some(CliAction::Ipc {
             pipe_name,
             command: ShellCommand::Shutdown,
@@ -80,6 +91,9 @@ fn parse_args() -> Result<Option<CliAction>, String> {
             }))
         }
         "launch" => Err("uso: wlasma-ctl launch <target>".to_string()),
+        "switch-theme" => {
+            Err("uso: wlasma-ctl switch-theme <ruta_carpeta> [--profile light|dark]".to_string())
+        }
         "inspect-theme" | "validate-theme" => {
             Err("uso: wlasma-ctl inspect-theme <ruta_carpeta> [--profile light|dark]".to_string())
         }
@@ -119,6 +133,16 @@ fn run_inspect_theme(path: &str, profile: Option<AeroProfile>) -> ExitCode {
         pkg.aero_tokens.text_primary,
         pkg.aero_tokens.glass_tint
     );
+    println!(
+        "Superficie: opacity={:.2}, radius={}px, margins=({}, {}, {}, {}), blur_behind={}",
+        pkg.surface.panel_opacity,
+        pkg.surface.corner_radius,
+        pkg.surface.margin_left,
+        pkg.surface.margin_top,
+        pkg.surface.margin_right,
+        pkg.surface.margin_bottom,
+        pkg.surface.blur_behind
+    );
     println!("Carpetas de iconos: {}", pkg.assets.icon_dirs.len());
     for dir in &pkg.assets.icon_dirs {
         println!("  - {}", dir.display());
@@ -153,6 +177,10 @@ fn main() -> ExitCode {
             }
             Ok(ShellResponse::Launched { target }) => {
                 println!("Launched: {target}");
+                ExitCode::SUCCESS
+            }
+            Ok(ShellResponse::ThemeSwitched { name, profile }) => {
+                println!("ThemeSwitched: {name} ({profile})");
                 ExitCode::SUCCESS
             }
             Ok(ShellResponse::ShuttingDown) => {

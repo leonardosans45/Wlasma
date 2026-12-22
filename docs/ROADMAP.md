@@ -11,6 +11,6 @@ Hoja de ruta incremental para el reemplazo modular de shell en Windows 11 escrit
 
 ## Hito 4 — Barra y dock (en desglose incremental)
 
-- **Hito 4A (implementado en `feat/hito4-bar-and-dock`) — Taskbar nativa reversible:** ocultamiento y restauración segura de `Shell_TrayWnd` y `Shell_SecondaryTrayWnd` mediante `NativeTaskbarGuard` RAII, flag opcional `--hide-taskbar` y flag de rescate `--restore` (sin matar `explorer.exe` ni tocar `Winlogon\Shell`).
-- **Hito 4B (pendiente) — Renderizado visual de la barra:** primera capa visual con GPUI / wgpu consumiendo `AeroPaletteTokens` y SVGs/iconos (`Nova 7`) del paquete KDE Store.
-- **Hito 4C (pendiente) — Módulos y widgets base:** modo barra/dock modular (inspirado en Zebar, GlazeBar, YASB y Muelle), menú/lanzador (Open-Shell / Flow Launcher) y accesos a utilidades.
+- **Hito 4A (completado en `ecfe7a0`) — Taskbar nativa reversible:** ocultamiento y restauración segura de `Shell_TrayWnd` y `Shell_SecondaryTrayWnd` mediante `NativeTaskbarGuard` RAII, flag opcional `--hide-taskbar` y flag de rescate `--restore` (sin matar `explorer.exe` ni tocar `Winlogon\Shell`).
+- **Hito 4B (implementado en `feat/hito4-bar-and-dock`) — Render visual con tokens KDE Aero:** render GDI doble-búfer (`WS_EX_LAYERED`) consumiendo `AeroPaletteTokens` (`window`, `button`, `focus`, `text`, `glass_tint`), marca `"Wlasma"`, reloj del sistema en vivo, flags `--theme`/`--profile` y cambio de tema en caliente vía `wlasma-ctl switch-theme`.
+- **Hito 4C (pendiente) — Módulos y widgets base:** modo barra/dock modular (inspirado en Zebar, GlazeBar, YASB y Muelle), menú/lanzador (Open-Shell / Flow Launcher) y renderizado avanzado con SVGs/GPUI/wgpu.

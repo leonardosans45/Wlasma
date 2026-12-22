@@ -57,6 +57,12 @@ pub enum ShellCommand {
     Ping,
     /// Solicitud para lanzar una aplicación o ejecutable.
     LaunchApp { target: String },
+    /// Solicitud de cambio de tema en caliente desde una carpeta KDE Store.
+    SwitchTheme {
+        path: String,
+        #[serde(default)]
+        profile: Option<String>,
+    },
     /// Solicitud de cierre limpio de la sesión de Wlasma.
     Shutdown,
 }
@@ -69,6 +75,8 @@ pub enum ShellResponse {
     Pong,
     /// Confirmación de lanzamiento de una aplicación.
     Launched { target: String },
+    /// Confirmación de cambio de tema en caliente.
+    ThemeSwitched { name: String, profile: String },
     /// Confirmación de inicio de cierre limpio de la sesión.
     ShuttingDown,
     /// Error al procesar o ejecutar un comando.
@@ -182,6 +190,10 @@ mod tests {
             ShellCommand::LaunchApp {
                 target: "notepad.exe".to_string(),
             },
+            ShellCommand::SwitchTheme {
+                path: r"C:\themes\XenDark".to_string(),
+                profile: Some("dark".to_string()),
+            },
             ShellCommand::Shutdown,
         ];
 
@@ -199,6 +211,10 @@ mod tests {
             ShellResponse::Pong,
             ShellResponse::Launched {
                 target: "calc.exe".to_string(),
+            },
+            ShellResponse::ThemeSwitched {
+                name: "Xen Dark".to_string(),
+                profile: "DarkAero".to_string(),
             },
             ShellResponse::ShuttingDown,
             ShellResponse::Error {

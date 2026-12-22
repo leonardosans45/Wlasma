@@ -1,13 +1,31 @@
 //! Ocultamiento y restauración reversible de la barra de tareas nativa de Windows
-//! (`Shell_TrayWnd` y `Shell_SecondaryTrayWnd`) sin terminar `explorer.exe`.
+//! (`Shell_TrayWnd` y `Shell_SecondaryTrayWnd`) y respaldo del workarea (`SPI_GETWORKAREA` /
+//! `SPI_SETWORKAREA`) sin terminar `explorer.exe`.
 
+use std::ffi::c_void;
 use std::fmt;
+use std::fs;
+use std::path::PathBuf;
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, ShowWindow, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW,
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowLongPtrW, GetWindowPlacement,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW,
+    SetWindowPlacement, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, HWND_BROADCAST,
+    SHOW_WINDOW_CMD, SMTO_ABORTIFHUNG, SMTO_NORMAL, SPIF_SENDCHANGE, SPI_GETWORKAREA,
+    SPI_SETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT, WM_SETTINGCHANGE,
+    WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+};
+
+use crate::{Win32Error, WorkAreaRect};
+
+const WORKAREA_BACKUP_FILENAME: &str = "wlasma-workarea-backup.txt";
 
 /// Resumen de ventanas de barra de tareas encontradas en la operación.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -35,6 +53,50 @@ impl fmt::Display for TaskbarSummary {
     }
 }
 
+/// Consulta el rectángulo actual del workarea del escritorio principal (`SPI_GETWORKAREA`).
+pub fn get_system_workarea() -> Result<WorkAreaRect, Win32Error> {
+    let mut rc = RECT::default();
+    // SAFETY: `rc` es una estructura `RECT` válida y mutable en el stack.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .map_err(Win32Error::WorkAreaUpdateFailed)?;
+
+    Ok(WorkAreaRect {
+        left: rc.left,
+        top: rc.top,
+        right: rc.right,
+        bottom: rc.bottom,
+    })
+}
+
+/// Aplica un nuevo rectángulo de workarea (`SPI_SETWORKAREA`) y notifica a las ventanas.
+pub fn set_system_workarea(rect: WorkAreaRect) -> Result<(), Win32Error> {
+    let mut rc = RECT {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+    };
+    // SAFETY: `rc` es un `RECT` válido durante toda la llamada a `SystemParametersInfoW`.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut rc as *mut RECT as *mut c_void),
+            SPIF_SENDCHANGE,
+        )
+    }
+    .map_err(Win32Error::WorkAreaUpdateFailed)?;
+
+    Ok(())
+}
+
 /// Oculta la barra de tareas nativa principal y todas las barras secundarias (multimonitor).
 pub fn hide_native_taskbar() -> TaskbarSummary {
     apply_taskbar_visibility(SW_HIDE)
@@ -45,20 +107,183 @@ pub fn restore_native_taskbar() -> TaskbarSummary {
     apply_taskbar_visibility(SW_SHOW)
 }
 
-/// Guard RAII que oculta la barra de tareas nativa al crearse y la restaura automáticamente en `Drop`.
+/// Restaura primero el workarea respaldado (si existe), muestra la barra nativa y notifica
+/// a las ventanas maximizadas para que se adapten al nuevo `workarea` (`--restore`).
+pub fn restore_native_taskbar_and_workarea() -> (Option<WorkAreaRect>, TaskbarSummary) {
+    let restored_workarea = read_workarea_backup().and_then(|saved| {
+        if set_system_workarea(saved).is_ok() {
+            clear_workarea_backup();
+            Some(saved)
+        } else {
+            None
+        }
+    });
+    let summary = restore_native_taskbar();
+    let _ = notify_workarea_change(true);
+    (restored_workarea, summary)
+}
+
+/// Difunde `WM_SETTINGCHANGE` (`SPI_SETWORKAREA`) y, si `refit_maximized` es `true`,
+/// reajusta las ventanas top-level visibles maximizadas al nuevo `workarea`.
+pub fn notify_workarea_change(refit_maximized: bool) -> usize {
+    let mut _result = 0usize;
+    // SAFETY: Notificación broadcast estándar con timeout corto para evitar bloqueos por apps colgadas.
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(SPI_SETWORKAREA.0 as usize),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG | SMTO_NORMAL,
+            250,
+            Some(&mut _result),
+        );
+    }
+
+    if !refit_maximized {
+        return 0;
+    }
+
+    if get_system_workarea().is_err() {
+        return 0;
+    }
+
+    // SAFETY: Consulta el monitor principal en el origen `(0, 0)`.
+    let primary_monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+
+    let mut ctx = RefitContext {
+        primary_monitor,
+        self_pid: std::process::id(),
+        refitted: 0,
+    };
+
+    // SAFETY: `ctx` permanece vivo en el stack durante toda la llamada síncrona a `EnumWindows`.
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_refit_maximized_proc),
+            LPARAM(&mut ctx as *mut RefitContext as isize),
+        );
+    }
+
+    ctx.refitted
+}
+
+struct RefitContext {
+    primary_monitor: HMONITOR,
+    self_pid: u32,
+    refitted: usize,
+}
+
+#[allow(dead_code)]
+fn compute_refit_rect(
+    workarea: WorkAreaRect,
+    current: WorkAreaRect,
+    has_thick_frame: bool,
+) -> WorkAreaRect {
+    let overhang = if has_thick_frame && current.left < workarea.left {
+        (workarea.left - current.left).clamp(0, 16)
+    } else {
+        0
+    };
+
+    WorkAreaRect {
+        left: workarea.left - overhang,
+        top: workarea.top - overhang,
+        right: workarea.right + overhang,
+        bottom: workarea.bottom + overhang,
+    }
+}
+
+unsafe extern "system" fn enum_refit_maximized_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut RefitContext);
+
+    if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    if IsIconic(hwnd).as_bool() || !IsZoomed(hwnd).as_bool() {
+        return BOOL(1);
+    }
+
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == ctx.self_pid {
+        return BOOL(1);
+    }
+
+    let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+    if (ex_style & WS_EX_TOPMOST.0) != 0 || (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+        return BOOL(1);
+    }
+
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if monitor != ctx.primary_monitor {
+        return BOOL(1);
+    }
+
+    let mut class_buf = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut class_buf);
+    if len > 0 {
+        let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+        if matches!(
+            class_name.as_str(),
+            "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+        ) {
+            return BOOL(1);
+        }
+    }
+
+    let mut wp = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    if GetWindowPlacement(hwnd, &mut wp).is_err() {
+        return BOOL(1);
+    }
+
+    // Re-maximizar vía `SetWindowPlacement` asíncrono para que DWM recalcule
+    // el rectángulo exacto contra el nuevo `SPI_SETWORKAREA` (Terminal, Chromium, Explorador).
+    let mut restore_wp = wp;
+    restore_wp.flags = WPF_ASYNCWINDOWPLACEMENT;
+    restore_wp.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+
+    let mut max_wp = wp;
+    max_wp.flags = WPF_ASYNCWINDOWPLACEMENT;
+    max_wp.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+
+    let _ = SetWindowPlacement(hwnd, &restore_wp);
+    if SetWindowPlacement(hwnd, &max_wp).is_ok() {
+        ctx.refitted += 1;
+    }
+
+    BOOL(1)
+}
+
+/// Guard RAII que respalda el workarea original, oculta la taskbar nativa y restaura ambos en `Drop`
+/// (primero `SPI_SETWORKAREA`, luego `SW_SHOW`).
 pub struct NativeTaskbarGuard {
     active: bool,
+    original_workarea: Option<WorkAreaRect>,
     hidden_summary: TaskbarSummary,
 }
 
 impl NativeTaskbarGuard {
-    /// Oculta la barra de tareas nativa y garantiza su restauración al salir del ámbito.
+    /// Respalda el workarea actual, oculta la taskbar nativa y garantiza la restauración en `Drop`.
     pub fn acquire() -> Self {
+        let original_workarea = get_system_workarea().ok();
+        if let Some(orig) = original_workarea {
+            write_workarea_backup(orig);
+        }
         let hidden_summary = hide_native_taskbar();
         Self {
             active: true,
+            original_workarea,
             hidden_summary,
         }
+    }
+
+    /// Rectángulo original del workarea guardado antes de ocultar la taskbar.
+    pub fn original_workarea(&self) -> Option<WorkAreaRect> {
+        self.original_workarea
     }
 
     /// Resumen de barras ocultadas al adquirir el guard.
@@ -66,24 +291,65 @@ impl NativeTaskbarGuard {
         self.hidden_summary
     }
 
-    /// Restaura la barra de tareas de forma inmediata y evita restaurarla dos veces en `Drop`.
-    pub fn restore_now(&mut self) -> Option<TaskbarSummary> {
-        if self.active {
-            self.active = false;
-            Some(restore_native_taskbar())
-        } else {
-            None
+    /// Restaura primero el workarea original y después muestra las barras nativas (idempotente).
+    pub fn restore_now(&mut self) -> Option<(Option<WorkAreaRect>, TaskbarSummary)> {
+        if !self.active {
+            return None;
         }
+        self.active = false;
+
+        let restored_workarea = self.original_workarea.and_then(|orig| {
+            if set_system_workarea(orig).is_ok() {
+                clear_workarea_backup();
+                Some(orig)
+            } else {
+                None
+            }
+        });
+        let summary = restore_native_taskbar();
+        let _ = notify_workarea_change(true);
+        Some((restored_workarea, summary))
     }
 }
 
 impl Drop for NativeTaskbarGuard {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            let _ = restore_native_taskbar();
-        }
+        let _ = self.restore_now();
     }
+}
+
+fn workarea_backup_path() -> PathBuf {
+    std::env::temp_dir().join(WORKAREA_BACKUP_FILENAME)
+}
+
+fn format_workarea_backup(rect: WorkAreaRect) -> String {
+    format!("{},{},{},{}", rect.left, rect.top, rect.right, rect.bottom)
+}
+
+fn parse_workarea_backup(raw: &str) -> Option<WorkAreaRect> {
+    let parts: Vec<&str> = raw.trim().split(',').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    Some(WorkAreaRect {
+        left: parts[0].parse().ok()?,
+        top: parts[1].parse().ok()?,
+        right: parts[2].parse().ok()?,
+        bottom: parts[3].parse().ok()?,
+    })
+}
+
+fn write_workarea_backup(rect: WorkAreaRect) {
+    let _ = fs::write(workarea_backup_path(), format_workarea_backup(rect));
+}
+
+fn read_workarea_backup() -> Option<WorkAreaRect> {
+    let raw = fs::read_to_string(workarea_backup_path()).ok()?;
+    parse_workarea_backup(&raw)
+}
+
+fn clear_workarea_backup() {
+    let _ = fs::remove_file(workarea_backup_path());
 }
 
 fn find_native_taskbars() -> (Option<HWND>, Vec<HWND>) {
@@ -139,7 +405,10 @@ fn apply_taskbar_visibility(cmd: SHOW_WINDOW_CMD) -> TaskbarSummary {
 mod tests {
     use std::cell::Cell;
 
-    use super::TaskbarSummary;
+    use super::{
+        compute_refit_rect, format_workarea_backup, parse_workarea_backup, TaskbarSummary,
+    };
+    use crate::WorkAreaRect;
 
     struct RestoreGuard<'a, F: FnMut()> {
         active: bool,
@@ -182,6 +451,46 @@ mod tests {
         };
         assert_eq!(summary.total(), 3);
         assert_eq!(summary.to_string(), "principal=sí, secundarias=2, total=3");
+    }
+
+    #[test]
+    fn roundtrip_workarea_backup_format() {
+        let rect = WorkAreaRect {
+            left: 0,
+            top: 60,
+            right: 1536,
+            bottom: 864,
+        };
+        let encoded = format_workarea_backup(rect);
+        assert_eq!(encoded, "0,60,1536,864");
+        assert_eq!(parse_workarea_backup(&encoded), Some(rect));
+        assert_eq!(parse_workarea_backup("invalid"), None);
+    }
+
+    #[test]
+    fn computes_refit_rect_with_and_without_frame() {
+        let wa = WorkAreaRect {
+            left: 0,
+            top: 40,
+            right: 1536,
+            bottom: 864,
+        };
+        let framed_cur = WorkAreaRect {
+            left: -8,
+            top: 52,
+            right: 1544,
+            bottom: 872,
+        };
+        assert_eq!(
+            compute_refit_rect(wa, framed_cur, true),
+            WorkAreaRect {
+                left: -8,
+                top: 32,
+                right: 1544,
+                bottom: 872
+            }
+        );
+        assert_eq!(compute_refit_rect(wa, wa, false), wa);
     }
 
     #[test]

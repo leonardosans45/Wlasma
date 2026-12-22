@@ -14,12 +14,16 @@ use thiserror::Error;
 pub mod aero;
 pub mod assets;
 pub mod color;
+pub mod frame_svg;
 pub mod metadata;
+pub mod surface;
 
 pub use aero::{AeroPaletteTokens, AeroProfile};
 pub use assets::ThemeAssets;
 pub use color::{KdeColorGroup, KdeColorScheme, RgbaColor};
+pub use frame_svg::{FrameBorders, PanelEdge};
 pub use metadata::{KdeAuthor, KdeThemeMetadata};
+pub use surface::ThemeSurfaceMetrics;
 
 /// Errores al cargar o parsear un paquete de tema KDE Store.
 #[derive(Debug, Error)]
@@ -55,7 +59,7 @@ pub enum ThemeError {
 }
 
 /// Paquete de tema de la KDE Store cargado y normalizado para Wlasma.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KdeThemePackage {
     /// Directorio raíz donde residen `.colors`, `metadata.json` y SVGs.
     pub root_dir: Option<PathBuf>,
@@ -65,6 +69,8 @@ pub struct KdeThemePackage {
     pub color_scheme: Option<KdeColorScheme>,
     /// Assets SVG, carpetas de iconos y archivo `.colors` descubiertos.
     pub assets: ThemeAssets,
+    /// Métricas de superficie (opacidad, radio de esquina, márgenes) leídas del tema.
+    pub surface: ThemeSurfaceMetrics,
     /// Tokens Aero mapeados desde el esquema KDE (con fallback por perfil).
     pub aero_tokens: AeroPaletteTokens,
 }
@@ -76,6 +82,7 @@ impl Default for KdeThemePackage {
             metadata: KdeThemeMetadata::default(),
             color_scheme: None,
             assets: ThemeAssets::default(),
+            surface: ThemeSurfaceMetrics::default(),
             aero_tokens: AeroPaletteTokens::light_aero_defaults(),
         }
     }
@@ -124,11 +131,30 @@ impl KdeThemePackage {
             return Err(ThemeError::EmptyThemePackage(root.to_path_buf()));
         }
 
+        let surface = surface::discover_surface_metrics(root, &assets);
+
         let aero_tokens = match &color_scheme {
-            Some(scheme) => AeroPaletteTokens::from_kde_scheme(scheme, profile_override),
-            None => AeroPaletteTokens::defaults_for(
-                profile_override.unwrap_or(AeroProfile::LightAero),
-            ),
+            Some(scheme) => {
+                AeroPaletteTokens::from_kde_scheme_with_surface(scheme, &surface, profile_override)
+            }
+            None => {
+                let inferred = profile_override.unwrap_or_else(|| {
+                    let id_lower = metadata.id.to_ascii_lowercase();
+                    let name_lower = metadata.name.to_ascii_lowercase();
+                    if id_lower.contains("dark")
+                        || name_lower.contains("dark")
+                        || name_lower.contains("oscuro")
+                    {
+                        AeroProfile::DarkAero
+                    } else {
+                        AeroProfile::LightAero
+                    }
+                });
+                let mut tokens = AeroPaletteTokens::defaults_for(inferred);
+                let panel_alpha = (surface.panel_opacity.clamp(0.15, 1.0) * 255.0).round() as u8;
+                tokens.glass_tint = tokens.surface_window.with_alpha(panel_alpha);
+                tokens
+            }
         };
 
         Ok(Self {
@@ -136,6 +162,7 @@ impl KdeThemePackage {
             metadata,
             color_scheme,
             assets,
+            surface,
             aero_tokens,
         })
     }
@@ -145,6 +172,38 @@ impl KdeThemePackage {
         self.root_dir
             .as_deref()
             .and_then(|root| self.assets.resolve_svg(root, query))
+    }
+
+    /// Altura recomendada de la barra en DIPs según los márgenes internos del propio tema.
+    pub fn recommended_bar_height_dip(&self) -> i32 {
+        self.surface.recommended_bar_height_dip()
+    }
+
+    /// Rasteriza `widgets/panel-background.svg[z]` en 9 partes a un buffer RGBA premultiplicado.
+    pub fn render_panel_rgba(
+        &self,
+        edge: PanelEdge,
+        borders: FrameBorders,
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<u8>> {
+        let root = self.root_dir.as_deref()?;
+        let rel = self.surface.source_svg.as_deref()?;
+        let xml = surface::read_svg_text(&root.join(rel))?;
+        frame_svg::render_panel_9slice_rgba(&xml, &self.aero_tokens, edge, borders, width, height)
+    }
+
+    /// Rasteriza un botón/ítem desde `widgets/tasks.svg[z]` a un buffer RGBA premultiplicado.
+    pub fn render_task_item_rgba(&self, width: u32, height: u32) -> Option<Vec<u8>> {
+        let root = self.root_dir.as_deref()?;
+        let tasks_svg = self
+            .assets
+            .resolve_svg(root, "widgets/tasks.svg")
+            .or_else(|| self.assets.resolve_svg(root, "widgets/tasks.svgz"))
+            .or_else(|| self.assets.resolve_svg(root, "tasks.svg"))
+            .or_else(|| self.assets.resolve_svg(root, "tasks.svgz"))?;
+        let xml = surface::read_svg_text(&tasks_svg)?;
+        frame_svg::render_task_9slice_rgba(&xml, &self.aero_tokens, width, height)
     }
 }
 

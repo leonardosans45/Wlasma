@@ -1,48 +1,57 @@
 //! Encapsulación de llamadas Win32 y código `unsafe` para Wlasma.
 //!
 //! Este es el **único** crate del workspace autorizado a usar `unsafe`.
-//! En el Hito 1 implementa `AppBarWindow`, una ventana mínima sin bordes registrada
-//! mediante `SHAppBarMessage` con liberación reversible garantizada por `Drop`.
+//! En el Hito 4B renderiza la AppBar con doble búfer GDI usando `BarThemeStyle`
+//! (derivado de `AeroPaletteTokens`), reloj local en vivo y cambio de tema en caliente.
 
 use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 mod pipe;
 pub use pipe::{serve_named_pipe, wake_named_pipe};
 
+mod render;
+pub use render::{BarColor, BarThemeStyle, BRAND_ITEM_WIDTH_PX, CLOCK_ITEM_WIDTH_PX};
+
 mod taskbar;
 pub use taskbar::{
-    hide_native_taskbar, restore_native_taskbar, NativeTaskbarGuard, TaskbarSummary,
+    get_system_workarea, hide_native_taskbar, notify_workarea_change, restore_native_taskbar,
+    restore_native_taskbar_and_workarea, set_system_workarea, NativeTaskbarGuard, TaskbarSummary,
 };
 
 use thiserror::Error;
 use windows::core::w;
 use windows::Win32::Foundation::{
-    GetLastError, COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT,
-    WPARAM,
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, UpdateWindow};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
     APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW,
-    MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
-    WM_CLOSE, WM_DESTROY, WM_QUIT, WM_USER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MSG,
+    PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_TIMER, WM_USER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_APPBAR_CALLBACK: u32 = WM_USER + 1;
 const WM_APPBAR_SHUTDOWN: u32 = WM_USER + 2;
-/// Color sólido temporal `#2B4C7E` en formato BGR (`COLORREF`) para distinguir la barra en `WlasmaTest`.
-const BAR_BG_COLOR_BGR: u32 = 0x007E_4C2B;
+const WM_APPBAR_THEME_UPDATED: u32 = WM_USER + 3;
+const CLOCK_TIMER_ID: usize = 1;
+const CLOCK_INTERVAL_MS: u32 = 1000;
 
 /// Errores devueltos por las operaciones Win32 de Wlasma.
 #[derive(Debug, Error)]
@@ -67,6 +76,9 @@ pub enum Win32Error {
 
     #[error("falló al posicionar la ventana AppBar: {0}")]
     WindowPositionFailed(windows::core::Error),
+
+    #[error("falló al consultar o actualizar el workarea del sistema: {0}")]
+    WorkAreaUpdateFailed(windows::core::Error),
 
     #[error("error en el bucle de mensajes Win32")]
     MessageLoopFailed,
@@ -164,8 +176,7 @@ impl AppBarShutdownHandle {
         let raw = self.hwnd_raw.load(Ordering::SeqCst);
         if raw != 0 {
             let hwnd = HWND(raw as *mut c_void);
-            // SAFETY: `hwnd` es el identificador de ventana almacenado por `AppBarWindow`.
-            // Si la ventana ya fue destruida, `PostMessageW` falla de forma inocua e ignoramos el resultado.
+            // SAFETY: `hwnd` es el identificador almacenado por `AppBarWindow`.
             unsafe {
                 let _ = PostMessageW(Some(hwnd), WM_APPBAR_SHUTDOWN, WPARAM(0), LPARAM(0));
             }
@@ -173,22 +184,108 @@ impl AppBarShutdownHandle {
     }
 }
 
-/// Ventana AppBar top-level sin bordes con gestión RAII.
-///
-/// Al destruirse (`Drop`), llama primero a `SHAppBarMessage(ABM_REMOVE, ...)` y después
-/// a `DestroyWindow`, asegurando que el área de trabajo de Windows vuelva a su estado anterior.
+/// Manejador seguro entre hilos (`Send + Sync`) para actualizar el tema de `AppBarWindow` en caliente.
+#[derive(Clone)]
+pub struct AppBarThemeHandle {
+    hwnd_raw: Arc<AtomicIsize>,
+    style: Arc<Mutex<BarThemeStyle>>,
+}
+
+impl AppBarThemeHandle {
+    /// Actualiza el estilo visual y solicita repintado inmediato en el hilo UI.
+    pub fn update_theme(&self, new_style: BarThemeStyle) {
+        if let Ok(mut guard) = self.style.lock() {
+            *guard = new_style;
+        }
+        let raw = self.hwnd_raw.load(Ordering::SeqCst);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut c_void);
+            // SAFETY: `hwnd` es válido mientras `AppBarWindow` siga vivo; si no, `PostMessageW` falla de forma inocua.
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_APPBAR_THEME_UPDATED, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+struct WindowSharedState {
+    style: Arc<Mutex<BarThemeStyle>>,
+    edge: AppBarEdge,
+    mode: WorkAreaMode,
+}
+
+/// Modo de reserva de área de trabajo de `AppBarWindow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkAreaMode {
+    /// Protocolo estándar `SHAppBarMessage` (convive con barras nativas visibles).
+    AppBar,
+    /// Ancla en el borde real (`y = 0` en `Top`) y aplica `SPI_SETWORKAREA` directamente
+    /// (para cuando `--hide-taskbar` oculta `Shell_TrayWnd`).
+    ExclusiveEdge,
+}
+
+fn compute_exclusive_rects(
+    edge: AppBarEdge,
+    screen_w: i32,
+    screen_h: i32,
+    height_px: i32,
+) -> (WorkAreaRect, WorkAreaRect) {
+    match edge {
+        AppBarEdge::Top => (
+            WorkAreaRect {
+                left: 0,
+                top: 0,
+                right: screen_w,
+                bottom: height_px,
+            },
+            WorkAreaRect {
+                left: 0,
+                top: height_px,
+                right: screen_w,
+                bottom: screen_h,
+            },
+        ),
+        AppBarEdge::Bottom => {
+            let top = (screen_h - height_px).max(0);
+            (
+                WorkAreaRect {
+                    left: 0,
+                    top,
+                    right: screen_w,
+                    bottom: screen_h,
+                },
+                WorkAreaRect {
+                    left: 0,
+                    top: 0,
+                    right: screen_w,
+                    bottom: top,
+                },
+            )
+        }
+    }
+}
+
+/// Ventana AppBar top-level sin bordes con renderizado GDI doble-búfer y gestión RAII.
 pub struct AppBarWindow {
     hwnd: HWND,
     hwnd_raw: Arc<AtomicIsize>,
     shutdown_requested: Arc<AtomicBool>,
+    style: Arc<Mutex<BarThemeStyle>>,
+    state_ptr: *mut WindowSharedState,
     edge: AppBarEdge,
     rect: WorkAreaRect,
+    desktop_workarea: Option<WorkAreaRect>,
     appbar_registered: bool,
 }
 
 impl AppBarWindow {
-    /// Crea la ventana sin bordes, la registra como AppBar y reserva `height_px` píxeles en `edge`.
-    pub fn new(edge: AppBarEdge, height_px: i32) -> Result<Self, Win32Error> {
+    /// Crea la ventana sin bordes, aplica `initial_style` y reserva `height_px` según `mode`.
+    pub fn new(
+        edge: AppBarEdge,
+        height_px: i32,
+        mode: WorkAreaMode,
+        initial_style: BarThemeStyle,
+    ) -> Result<Self, Win32Error> {
         if height_px <= 0 {
             return Err(Win32Error::InvalidHeight(height_px));
         }
@@ -204,7 +301,7 @@ impl AppBarWindow {
         // SAFETY: La clase `WlasmaAppBarWindow` ya fue registrada con `appbar_wnd_proc`.
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
                 w!("WlasmaAppBarWindow"),
                 w!("Wlasma AppBar"),
                 WS_POPUP,
@@ -220,60 +317,94 @@ impl AppBarWindow {
         }
         .map_err(Win32Error::WindowCreationFailed)?;
 
-        let mut abd = APPBARDATA {
-            cbSize: size_of::<APPBARDATA>() as u32,
-            hWnd: hwnd,
-            uCallbackMessage: WM_APPBAR_CALLBACK,
-            ..Default::default()
-        };
+        let style_snapshot = initial_style.clone();
+        let style = Arc::new(Mutex::new(initial_style));
+        let state_ptr = Box::into_raw(Box::new(WindowSharedState {
+            style: Arc::clone(&style),
+            edge,
+            mode,
+        }));
 
-        // SAFETY: `abd` tiene `cbSize`, `hWnd` válido y `uCallbackMessage` inicializados.
-        let registered = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) };
-        if registered == 0 {
-            // SAFETY: Limpieza de la ventana recién creada si falla `ABM_NEW`.
-            unsafe {
-                let _ = DestroyWindow(hwnd);
+        // SAFETY: Se adjunta `state_ptr` al `HWND` (UpdateLayeredWindow maneja alfa por píxel).
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        }
+
+        let (rect, desktop_workarea, appbar_registered) = match mode {
+            WorkAreaMode::AppBar => {
+                let mut abd = APPBARDATA {
+                    cbSize: size_of::<APPBARDATA>() as u32,
+                    hWnd: hwnd,
+                    uCallbackMessage: WM_APPBAR_CALLBACK,
+                    ..Default::default()
+                };
+
+                // SAFETY: `abd` tiene `cbSize`, `hWnd` válido y `uCallbackMessage` inicializados.
+                let registered = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) };
+                if registered == 0 {
+                    // SAFETY: Limpieza completa si falla `ABM_NEW`.
+                    unsafe {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        let _ = DestroyWindow(hwnd);
+                        drop(Box::from_raw(state_ptr));
+                    }
+                    return Err(Win32Error::AppBarRegistrationFailed);
+                }
+
+                abd.uEdge = edge.to_u32();
+                abd.rc = match edge {
+                    AppBarEdge::Top => RECT {
+                        left: 0,
+                        top: 0,
+                        right: screen_w,
+                        bottom: height_px,
+                    },
+                    AppBarEdge::Bottom => RECT {
+                        left: 0,
+                        top: (screen_h - height_px).max(0),
+                        right: screen_w,
+                        bottom: screen_h,
+                    },
+                };
+
+                // SAFETY: `abd` está registrado y contiene el rectángulo y borde deseados.
+                unsafe {
+                    SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+                }
+                match edge {
+                    AppBarEdge::Top => abd.rc.bottom = abd.rc.top + height_px,
+                    AppBarEdge::Bottom => abd.rc.top = abd.rc.bottom - height_px,
+                }
+                // SAFETY: Se fija la posición final tras ajustar la altura según el protocolo de AppBar.
+                unsafe {
+                    SHAppBarMessage(ABM_SETPOS, &mut abd);
+                }
+
+                let bar_rect = WorkAreaRect {
+                    left: abd.rc.left,
+                    top: abd.rc.top,
+                    right: abd.rc.right,
+                    bottom: abd.rc.bottom,
+                };
+                (bar_rect, None, true)
             }
-            return Err(Win32Error::AppBarRegistrationFailed);
-        }
-
-        abd.uEdge = edge.to_u32();
-        abd.rc = match edge {
-            AppBarEdge::Top => RECT {
-                left: 0,
-                top: 0,
-                right: screen_w,
-                bottom: height_px,
-            },
-            AppBarEdge::Bottom => RECT {
-                left: 0,
-                top: (screen_h - height_px).max(0),
-                right: screen_w,
-                bottom: screen_h,
-            },
+            WorkAreaMode::ExclusiveEdge => {
+                let (bar_rect, desktop_wa) =
+                    compute_exclusive_rects(edge, screen_w, screen_h, height_px);
+                if let Err(err) = set_system_workarea(desktop_wa) {
+                    // SAFETY: Limpieza completa si falla `SPI_SETWORKAREA`.
+                    unsafe {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        let _ = DestroyWindow(hwnd);
+                        drop(Box::from_raw(state_ptr));
+                    }
+                    return Err(err);
+                }
+                (bar_rect, Some(desktop_wa), false)
+            }
         };
 
-        // SAFETY: `abd` está registrado y contiene el rectángulo y borde deseados.
-        unsafe {
-            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-        }
-        match edge {
-            AppBarEdge::Top => abd.rc.bottom = abd.rc.top + height_px,
-            AppBarEdge::Bottom => abd.rc.top = abd.rc.bottom - height_px,
-        }
-        // SAFETY: Se fija la posición final tras ajustar la altura según el protocolo de AppBar.
-        unsafe {
-            SHAppBarMessage(ABM_SETPOS, &mut abd);
-        }
-
-        let rect = WorkAreaRect {
-            left: abd.rc.left,
-            top: abd.rc.top,
-            right: abd.rc.right,
-            bottom: abd.rc.bottom,
-        };
-
-        // SAFETY: `hwnd` es válido y el rectángulo proviene de `ABM_SETPOS`.
+        // SAFETY: `hwnd` es válido y el rectángulo está listo para posicionarse en pantalla.
         let pos_result = unsafe {
             SetWindowPos(
                 hwnd,
@@ -288,36 +419,54 @@ impl AppBarWindow {
         if let Err(err) = pos_result {
             // SAFETY: Rollback determinista si falla el posicionamiento.
             unsafe {
-                let mut remove_data = APPBARDATA {
-                    cbSize: size_of::<APPBARDATA>() as u32,
-                    hWnd: hwnd,
-                    ..Default::default()
-                };
-                SHAppBarMessage(ABM_REMOVE, &mut remove_data);
+                if appbar_registered {
+                    let mut remove_data = APPBARDATA {
+                        cbSize: size_of::<APPBARDATA>() as u32,
+                        hWnd: hwnd,
+                        ..Default::default()
+                    };
+                    SHAppBarMessage(ABM_REMOVE, &mut remove_data);
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(hwnd);
+                drop(Box::from_raw(state_ptr));
             }
             return Err(Win32Error::WindowPositionFailed(err));
         }
 
-        // SAFETY: Muestra y actualiza la ventana sin robar el foco.
+        // SAFETY: Muestra, renderiza la capa redondeada BGRA y programa el reloj cada 1 segundo.
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = UpdateWindow(hwnd);
+            render::update_bar_layer(hwnd, &style_snapshot);
+            let _ = SetTimer(Some(hwnd), CLOCK_TIMER_ID, CLOCK_INTERVAL_MS, None);
+        }
+
+        if mode == WorkAreaMode::ExclusiveEdge {
+            let refitted = notify_workarea_change(true);
+            let _ = refitted;
         }
 
         Ok(Self {
             hwnd,
             hwnd_raw: Arc::new(AtomicIsize::new(hwnd.0 as isize)),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
+            style,
+            state_ptr,
             edge,
             rect,
-            appbar_registered: true,
+            desktop_workarea,
+            appbar_registered,
         })
     }
 
-    /// Rectángulo final asignado por Windows a la AppBar.
+    /// Rectángulo final asignado a la barra.
     pub fn rect(&self) -> WorkAreaRect {
         self.rect
+    }
+
+    /// Rectángulo de workarea aplicado al escritorio cuando se usa `WorkAreaMode::ExclusiveEdge`.
+    pub fn desktop_workarea(&self) -> Option<WorkAreaRect> {
+        self.desktop_workarea
     }
 
     /// Borde de pantalla en el que está anclada la AppBar.
@@ -333,9 +482,15 @@ impl AppBarWindow {
         }
     }
 
+    /// Devuelve un manejador `Send + Sync` para actualizar el tema en caliente desde IPC.
+    pub fn theme_handle(&self) -> AppBarThemeHandle {
+        AppBarThemeHandle {
+            hwnd_raw: Arc::clone(&self.hwnd_raw),
+            style: Arc::clone(&self.style),
+        }
+    }
+
     /// Procesa los mensajes pendientes de forma no bloqueante.
-    ///
-    /// Devuelve `false` cuando se ha solicitado el cierre o se recibió `WM_QUIT`.
     pub fn pump_messages(&self) -> bool {
         if self.shutdown_requested.load(Ordering::SeqCst) {
             return false;
@@ -388,6 +543,13 @@ impl Drop for AppBarWindow {
     fn drop(&mut self) {
         self.hwnd_raw.store(0, Ordering::SeqCst);
 
+        if !self.hwnd.is_invalid() {
+            // SAFETY: Detener el temporizador del reloj antes de desmontar la ventana.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), CLOCK_TIMER_ID);
+            }
+        }
+
         if self.appbar_registered {
             let mut abd = APPBARDATA {
                 cbSize: size_of::<APPBARDATA>() as u32,
@@ -402,11 +564,20 @@ impl Drop for AppBarWindow {
         }
 
         if !self.hwnd.is_invalid() {
-            // SAFETY: `self.hwnd` pertenece exclusivamente a este `AppBarWindow`.
+            // SAFETY: Se limpia `GWLP_USERDATA` antes de `DestroyWindow` para evitar punteros colgantes.
             unsafe {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
             }
             self.hwnd = HWND::default();
+        }
+
+        if !self.state_ptr.is_null() {
+            // SAFETY: `self.state_ptr` ya no es accesible desde el `wnd_proc`.
+            unsafe {
+                drop(Box::from_raw(self.state_ptr));
+            }
+            self.state_ptr = std::ptr::null_mut();
         }
     }
 }
@@ -424,16 +595,15 @@ fn query_primary_screen_size() -> Result<(i32, i32), Win32Error> {
 }
 
 fn ensure_window_class_registered(hinstance: HINSTANCE) -> Result<(), Win32Error> {
-    // SAFETY: Se registran los campos mínimos válidos de `WNDCLASSW` con un pincel sólido de fondo.
+    // SAFETY: Se registran los campos mínimos válidos de `WNDCLASSW` sin pincel de fondo
+    // porque `WM_PAINT` dibuja con doble búfer y `WM_ERASEBKGND` evita el parpadeo.
     let atom = unsafe {
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        let brush = CreateSolidBrush(COLORREF(BAR_BG_COLOR_BGR));
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(appbar_wnd_proc),
             hInstance: hinstance,
             hCursor: cursor,
-            hbrBackground: brush,
             lpszClassName: w!("WlasmaAppBarWindow"),
             ..Default::default()
         };
@@ -451,6 +621,19 @@ fn ensure_window_class_registered(hinstance: HINSTANCE) -> Result<(), Win32Error
     Ok(())
 }
 
+unsafe fn current_style_for_hwnd(hwnd: HWND) -> BarThemeStyle {
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if raw == 0 {
+        return BarThemeStyle::default();
+    }
+    let state = &*(raw as *const WindowSharedState);
+    state
+        .style
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
+}
+
 unsafe extern "system" fn appbar_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -458,13 +641,100 @@ unsafe extern "system" fn appbar_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            let style = current_style_for_hwnd(hwnd);
+            render::update_bar_layer(hwnd, &style);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == CLOCK_TIMER_ID {
+                let style = current_style_for_hwnd(hwnd);
+                render::update_bar_layer(hwnd, &style);
+            }
+            LRESULT(0)
+        }
+        WM_APPBAR_THEME_UPDATED => {
+            let (style, edge, mode) = {
+                let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+                if raw == 0 {
+                    (BarThemeStyle::default(), AppBarEdge::Top, WorkAreaMode::AppBar)
+                } else {
+                    let state = &*(raw as *const WindowSharedState);
+                    let style = state
+                        .style
+                        .lock()
+                        .map(|guard| guard.clone())
+                        .unwrap_or_default();
+                    (style, state.edge, state.mode)
+                }
+            };
+
+            if style.bar_height_px > 0 {
+                let mut cur_rect = RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut cur_rect);
+                let cur_h = cur_rect.bottom - cur_rect.top;
+                if cur_h != style.bar_height_px {
+                    if let Ok((screen_w, screen_h)) = query_primary_screen_size() {
+                        if mode == WorkAreaMode::ExclusiveEdge {
+                            let (bar_rect, desktop_wa) = compute_exclusive_rects(
+                                edge,
+                                screen_w,
+                                screen_h,
+                                style.bar_height_px,
+                            );
+                            let _ = set_system_workarea(desktop_wa);
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(HWND_TOPMOST),
+                                bar_rect.left,
+                                bar_rect.top,
+                                bar_rect.width().max(1),
+                                bar_rect.height().max(1),
+                                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                            let _ = notify_workarea_change(true);
+                        }
+                    }
+                }
+            }
+
+            render::update_bar_layer(hwnd, &style);
+            LRESULT(0)
+        }
         WM_CLOSE | WM_DESTROY => {
-            // No destruir aquí en WM_CLOSE para que `Drop` ejecute ABM_REMOVE antes de DestroyWindow.
             PostQuitMessage(0);
             LRESULT(0)
         }
         WM_APPBAR_CALLBACK => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Devuelve el ancho del monitor principal en píxeles físicos.
+pub fn primary_screen_width() -> Result<i32, Win32Error> {
+    query_primary_screen_size().map(|(w, _)| w)
+}
+
+/// Habilita DPI Awareness Per-Monitor V2 para operar en píxeles físicos 1:1 con Windows 11.
+pub fn enable_dpi_awareness() {
+    // SAFETY: Configuración estándar al inicio del proceso antes de crear ventanas.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// Escala una medida lógica (en DIPs a 96 DPI) al DPI actual del sistema.
+pub fn scale_for_system_dpi(logical_px: i32) -> i32 {
+    // SAFETY: `GetDpiForSystem` no tiene precondiciones inseguras.
+    let dpi = unsafe { GetDpiForSystem() } as i32;
+    if dpi <= 96 {
+        logical_px
+    } else {
+        (logical_px * dpi + 48) / 96
     }
 }
 
@@ -490,11 +760,62 @@ pub fn launch_app(target: &str) -> Result<u32, Win32Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppBarEdge, AppBarWindow, Win32Error};
+    use super::{
+        compute_exclusive_rects, AppBarEdge, AppBarWindow, BarThemeStyle, Win32Error, WorkAreaMode,
+        WorkAreaRect,
+    };
 
     #[test]
     fn reject_non_positive_height() {
-        let result = AppBarWindow::new(AppBarEdge::Top, 0);
+        let result = AppBarWindow::new(
+            AppBarEdge::Top,
+            0,
+            WorkAreaMode::ExclusiveEdge,
+            BarThemeStyle::default(),
+        );
         assert!(matches!(result, Err(Win32Error::InvalidHeight(0))));
+    }
+
+    #[test]
+    fn computes_exclusive_top_and_bottom_rects() {
+        let (bar_top, wa_top) = compute_exclusive_rects(AppBarEdge::Top, 1536, 864, 40);
+        assert_eq!(
+            bar_top,
+            WorkAreaRect {
+                left: 0,
+                top: 0,
+                right: 1536,
+                bottom: 40
+            }
+        );
+        assert_eq!(
+            wa_top,
+            WorkAreaRect {
+                left: 0,
+                top: 40,
+                right: 1536,
+                bottom: 864
+            }
+        );
+
+        let (bar_bot, wa_bot) = compute_exclusive_rects(AppBarEdge::Bottom, 1536, 864, 40);
+        assert_eq!(
+            bar_bot,
+            WorkAreaRect {
+                left: 0,
+                top: 824,
+                right: 1536,
+                bottom: 864
+            }
+        );
+        assert_eq!(
+            wa_bot,
+            WorkAreaRect {
+                left: 0,
+                top: 0,
+                right: 1536,
+                bottom: 824
+            }
+        );
     }
 }

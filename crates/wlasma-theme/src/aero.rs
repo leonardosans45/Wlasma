@@ -6,6 +6,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::color::{KdeColorScheme, RgbaColor};
+use crate::surface::ThemeSurfaceMetrics;
 
 /// Perfil estético Aero de destino.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +105,15 @@ impl AeroPaletteTokens {
 
     /// Construye tokens Aero desde un `KdeColorScheme`, usando fallbacks del perfil detectado o forzado.
     pub fn from_kde_scheme(scheme: &KdeColorScheme, profile_override: Option<AeroProfile>) -> Self {
+        Self::from_kde_scheme_with_surface(scheme, &ThemeSurfaceMetrics::default(), profile_override)
+    }
+
+    /// Construye tokens Aero tomando tanto los colores como la opacidad/bordes del propio tema.
+    pub fn from_kde_scheme_with_surface(
+        scheme: &KdeColorScheme,
+        surface: &ThemeSurfaceMetrics,
+        profile_override: Option<AeroProfile>,
+    ) -> Self {
         let profile = profile_override.unwrap_or_else(|| detect_profile(scheme));
         let defaults = Self::defaults_for(profile);
 
@@ -111,11 +121,18 @@ impl AeroPaletteTokens {
             .window
             .background_normal
             .unwrap_or(defaults.surface_window);
+        let panel_alpha = (surface.panel_opacity.clamp(0.15, 1.0) * 255.0).round() as u8;
         let glass_tint = match scheme.window.background_normal {
-            Some(bg) if bg.a == 255 => bg.with_alpha(defaults.glass_tint.a),
+            Some(bg) if bg.a == 255 => bg.with_alpha(panel_alpha),
             Some(bg) => bg,
             None => defaults.glass_tint,
         };
+        let glass_border = scheme
+            .window
+            .decoration_hover
+            .or(scheme.window.decoration_focus)
+            .map(|c| c.with_alpha(96))
+            .unwrap_or(defaults.glass_border);
 
         Self {
             profile,
@@ -157,7 +174,7 @@ impl AeroPaletteTokens {
                 .selection
                 .foreground_normal
                 .unwrap_or(defaults.text_on_accent),
-            glass_border: defaults.glass_border,
+            glass_border,
             glass_tint,
         }
     }
@@ -190,7 +207,7 @@ ForegroundNormal=235,238,242
         let tokens = AeroPaletteTokens::from_kde_scheme(&scheme, None);
         assert_eq!(tokens.profile, AeroProfile::DarkAero);
         assert_eq!(tokens.surface_window, RgbaColor::rgb(28, 31, 38));
-        assert_eq!(tokens.glass_tint.a, 195);
+        assert_eq!(tokens.glass_tint.a, 224);
     }
 
     #[test]
