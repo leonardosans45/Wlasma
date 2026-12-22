@@ -14,6 +14,11 @@ use std::sync::Arc;
 mod pipe;
 pub use pipe::{serve_named_pipe, wake_named_pipe};
 
+mod taskbar;
+pub use taskbar::{
+    hide_native_taskbar, restore_native_taskbar, NativeTaskbarGuard, TaskbarSummary,
+};
+
 use thiserror::Error;
 use windows::core::w;
 use windows::Win32::Foundation::{

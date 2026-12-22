@@ -1,4 +1,4 @@
-//! Binario ejecutable principal de Wlasma (Hito 2 - AppBar Win32 + servidor IPC Named Pipe).
+//! Binario ejecutable principal de Wlasma (Hito 4A - AppBar + Named Pipe IPC + Taskbar Guard).
 
 #![forbid(unsafe_code)]
 
@@ -8,14 +8,25 @@ use std::sync::Arc;
 use std::thread;
 
 use wlasma_ipc::{default_pipe_name, ShellCommand, ShellResponse};
-use wlasma_win32::{serve_named_pipe, wake_named_pipe, AppBarEdge, AppBarWindow};
+use wlasma_win32::{
+    restore_native_taskbar, serve_named_pipe, wake_named_pipe, AppBarEdge, AppBarWindow,
+    NativeTaskbarGuard,
+};
 
 const DEFAULT_BAR_EDGE: AppBarEdge = AppBarEdge::Top;
 const DEFAULT_BAR_HEIGHT_PX: i32 = 40;
 
-fn parse_pipe_arg() -> Result<String, String> {
+struct SessionConfig {
+    pipe_name: String,
+    hide_taskbar: bool,
+    restore_only: bool,
+}
+
+fn parse_args() -> Result<SessionConfig, String> {
     let mut args = std::env::args().skip(1);
     let mut pipe_name = default_pipe_name();
+    let mut hide_taskbar = false;
+    let mut restore_only = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -24,8 +35,14 @@ fn parse_pipe_arg() -> Result<String, String> {
                     .next()
                     .ok_or_else(|| "falta el valor después de --pipe".to_string())?;
             }
+            "--hide-taskbar" => {
+                hide_taskbar = true;
+            }
+            "--restore" => {
+                restore_only = true;
+            }
             "-h" | "--help" => {
-                println!("Uso: wlasma-session [--pipe <nombre_pipe>]");
+                println!("Uso: wlasma-session [--pipe <nombre_pipe>] [--hide-taskbar] [--restore]");
                 std::process::exit(0);
             }
             other => {
@@ -34,7 +51,11 @@ fn parse_pipe_arg() -> Result<String, String> {
         }
     }
 
-    Ok(pipe_name)
+    Ok(SessionConfig {
+        pipe_name,
+        hide_taskbar,
+        restore_only,
+    })
 }
 
 fn handle_ipc_line(
@@ -76,15 +97,35 @@ fn handle_ipc_line(
 }
 
 fn main() -> ExitCode {
-    let pipe_name = match parse_pipe_arg() {
-        Ok(name) => name,
+    let config = match parse_args() {
+        Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("[wlasma-session] {err}");
             return ExitCode::FAILURE;
         }
     };
 
-    println!("[wlasma-session] Iniciando Wlasma (Hito 2 - AppBar Win32 + Named Pipe IPC)");
+    if config.restore_only {
+        let summary = restore_native_taskbar();
+        println!("[wlasma-session] Barra de tareas nativa restaurada ({summary}).");
+        return ExitCode::SUCCESS;
+    }
+
+    let pipe_name = config.pipe_name;
+
+    println!("[wlasma-session] Iniciando Wlasma (Hito 4A - AppBar + Named Pipe IPC + Taskbar Guard)");
+
+    let mut taskbar_guard = if config.hide_taskbar {
+        let guard = NativeTaskbarGuard::acquire();
+        println!(
+            "[wlasma-session] Barra de tareas nativa oculta ({}). Se restaurará automáticamente al salir.",
+            guard.summary()
+        );
+        Some(guard)
+    } else {
+        None
+    };
+
     println!(
         "[wlasma-session] Registrando AppBar en borde {DEFAULT_BAR_EDGE} ({DEFAULT_BAR_HEIGHT_PX}px)..."
     );
@@ -150,6 +191,12 @@ fn main() -> ExitCode {
     let _ = ipc_thread.join();
 
     drop(appbar);
+
+    if let Some(mut guard) = taskbar_guard.take() {
+        if let Some(restored) = guard.restore_now() {
+            println!("[wlasma-session] Barra de tareas nativa restaurada ({restored}).");
+        }
+    }
 
     match loop_result {
         Ok(()) => {
