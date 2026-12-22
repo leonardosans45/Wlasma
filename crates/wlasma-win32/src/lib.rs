@@ -45,9 +45,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MF_SEPARATOR, MF_STRING, MSG,
     PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_NULL, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_NULL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
+    WM_TIMER, WM_USER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const WM_APPBAR_CALLBACK: u32 = WM_USER + 1;
@@ -258,6 +258,7 @@ struct WindowSharedState {
     edge: AppBarEdge,
     mode: WorkAreaMode,
     is_dock_mode: Arc<AtomicBool>,
+    menu_open: AtomicBool,
     context_menu_handler: Arc<Mutex<Option<ContextMenuHandler>>>,
 }
 
@@ -375,6 +376,7 @@ impl AppBarWindow {
             edge,
             mode,
             is_dock_mode: Arc::clone(&is_dock_mode),
+            menu_open: AtomicBool::new(false),
             context_menu_handler: Arc::clone(&context_menu_handler),
         }));
 
@@ -711,6 +713,92 @@ unsafe fn current_style_for_hwnd(hwnd: HWND) -> BarThemeStyle {
         .unwrap_or_default()
 }
 
+unsafe fn is_menu_open_for_hwnd(hwnd: HWND) -> bool {
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if raw == 0 {
+        return false;
+    }
+    let state = &*(raw as *const WindowSharedState);
+    state.menu_open.load(Ordering::SeqCst)
+}
+
+unsafe fn show_context_menu(hwnd: HWND, pt: POINT) {
+    let (is_dock, handler) = {
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if raw == 0 {
+            return;
+        }
+        let state = &*(raw as *const WindowSharedState);
+        if state
+            .menu_open
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let is_dock = state.is_dock_mode.load(Ordering::SeqCst);
+        let handler = state
+            .context_menu_handler
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        (is_dock, handler)
+    };
+
+    let mut selected_id = 0usize;
+    if let Ok(hmenu) = CreatePopupMenu() {
+        let toggle_label = if is_dock {
+            w!("Convertir en Barra")
+        } else {
+            w!("Convertir en Dock")
+        };
+        let _ = AppendMenuW(hmenu, MF_STRING, MENU_ID_TOGGLE_DOCK, toggle_label);
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_ID_CREATE_TOP_BAR,
+            w!("Nueva barra (Top)"),
+        );
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_ID_CREATE_BOTTOM_BAR,
+            w!("Nueva barra (Bottom)"),
+        );
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_ID_RESTORE_AND_EXIT,
+            w!("Restaurar taskbar y salir"),
+        );
+
+        let _ = SetForegroundWindow(hwnd);
+        let selected = TrackPopupMenu(
+            hmenu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        );
+        selected_id = selected.0 as usize;
+        let _ = DestroyMenu(hmenu);
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if raw != 0 {
+        let state = &*(raw as *const WindowSharedState);
+        state.menu_open.store(false, Ordering::SeqCst);
+    }
+
+    if let (Some(action), Some(cb)) = (menu_id_to_action(selected_id), handler) {
+        cb(action);
+    }
+}
+
 unsafe extern "system" fn appbar_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -728,76 +816,29 @@ unsafe extern "system" fn appbar_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == CLOCK_TIMER_ID {
+            if wparam.0 == CLOCK_TIMER_ID && !is_menu_open_for_hwnd(hwnd) {
                 let style = current_style_for_hwnd(hwnd);
                 render::update_bar_layer(hwnd, &style);
             }
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let (is_dock, handler) = {
-                let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-                if raw == 0 {
-                    (false, None)
-                } else {
-                    let state = &*(raw as *const WindowSharedState);
-                    let is_dock = state.is_dock_mode.load(Ordering::SeqCst);
-                    let handler = state
-                        .context_menu_handler
-                        .lock()
-                        .ok()
-                        .and_then(|slot| slot.clone());
-                    (is_dock, handler)
-                }
-            };
-
-            if let Ok(hmenu) = CreatePopupMenu() {
-                let toggle_label = if is_dock {
-                    w!("Convertir en Barra")
-                } else {
-                    w!("Convertir en Dock")
-                };
-                let _ = AppendMenuW(hmenu, MF_STRING, MENU_ID_TOGGLE_DOCK, toggle_label);
-                let _ = AppendMenuW(
-                    hmenu,
-                    MF_STRING,
-                    MENU_ID_CREATE_TOP_BAR,
-                    w!("Nueva barra (Top)"),
-                );
-                let _ = AppendMenuW(
-                    hmenu,
-                    MF_STRING,
-                    MENU_ID_CREATE_BOTTOM_BAR,
-                    w!("Nueva barra (Bottom)"),
-                );
-                let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, None);
-                let _ = AppendMenuW(
-                    hmenu,
-                    MF_STRING,
-                    MENU_ID_RESTORE_AND_EXIT,
-                    w!("Restaurar taskbar y salir"),
-                );
-
-                let mut pt = POINT::default();
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            show_context_menu(hwnd, pt);
+            LRESULT(0)
+        }
+        WM_CONTEXTMENU => {
+            let mut pt = POINT::default();
+            if lparam.0 == -1 {
+                let mut rc = RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rc);
+                pt.x = rc.left + 24;
+                pt.y = rc.bottom;
+            } else {
                 let _ = GetCursorPos(&mut pt);
-                let _ = SetForegroundWindow(hwnd);
-                let selected = TrackPopupMenu(
-                    hmenu,
-                    TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN,
-                    pt.x,
-                    pt.y,
-                    None,
-                    hwnd,
-                    None,
-                );
-                let _ = DestroyMenu(hmenu);
-                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-
-                if let (Some(action), Some(cb)) = (menu_id_to_action(selected.0 as usize), handler)
-                {
-                    cb(action);
-                }
             }
+            show_context_menu(hwnd, pt);
             LRESULT(0)
         }
         WM_APPBAR_THEME_UPDATED => {

@@ -362,6 +362,7 @@ pub(crate) fn render_bar_backdrop(
         if svg_w == width as u32
             && svg_h == height as u32
             && rgba.len() == (width * height) as usize * 4
+            && rgba.chunks_exact(4).any(|px| px[3] > 0)
         {
             for (dst, src) in pixels.iter_mut().zip(rgba.chunks_exact(4)) {
                 let r = src[0] as u32;

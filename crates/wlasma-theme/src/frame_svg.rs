@@ -332,8 +332,28 @@ fn draw_slice(
 
     let sx = dst_w / src_w;
     let sy = dst_h / src_h;
-    // `resvg::render_node` ya aplica `pre_translate(-bbox.x(), -bbox.y())` internamente.
-    let transform = Transform::from_scale(sx, sy).post_translate(dst_x, dst_y);
+    // `resvg::render_node` usa `abs_layer_bounding_box()` (incluye ancestros) para hacer
+    // `pre_translate(-bbox.x(), -bbox.y())`, pero al renderizar `node` solo aplica su
+    // `transform()` local. Compensamos aplicando el transform acumulado de los ancestros.
+    let parent_tf = match node {
+        Node::Group(g) => g
+            .transform()
+            .invert()
+            .map(|inv| g.abs_transform().pre_concat(inv))
+            .unwrap_or_else(Transform::identity),
+        Node::Text(t) => t
+            .flattened()
+            .transform()
+            .invert()
+            .map(|inv| t.abs_transform().pre_concat(inv))
+            .unwrap_or_else(Transform::identity),
+        Node::Path(_) | Node::Image(_) => node.abs_transform(),
+    };
+    let transform = Transform::from_scale(sx, sy)
+        .post_translate(dst_x, dst_y)
+        .pre_translate(-bbox.x(), -bbox.y())
+        .pre_concat(parent_tf)
+        .pre_translate(bbox.x(), bbox.y());
 
     resvg::render_node(node, transform, &mut pixmap.as_mut());
 }
@@ -411,5 +431,45 @@ mod tests {
         let buf = render_task_9slice_rgba(tasks_svg, &tokens, 80, 28).expect("render tasks SVG");
         assert_eq!(buf.len(), 80 * 28 * 4);
         assert!(buf[((14 * 80) + 40) * 4 + 3] > 180);
+    }
+
+    #[test]
+    fn renders_slices_inside_transformed_parent_layer() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200">
+            <defs>
+                <style type="text/css" id="current-color-scheme"></style>
+                <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="10">
+                    <stop offset="0" stop-color="#ffffff" stop-opacity="0.8"/>
+                    <stop offset="1" stop-color="#ffffff" stop-opacity="0.0"/>
+                </linearGradient>
+            </defs>
+            <g id="layer1" transform="translate(60.5, 58.13782)">
+                <g id="north-center" transform="matrix(-1 0 0 -1 6 6)">
+                    <rect x="0" y="0" width="20" height="10" class="ColorScheme-Background" style="fill:currentColor;fill-opacity:0.50;"/>
+                    <rect x="0" y="0" width="20" height="10" style="fill:url(#gloss);"/>
+                </g>
+                <g id="north-bottom" transform="matrix(-1 0 0 -1 0 -22)">
+                    <rect x="0" y="0" width="20" height="4" class="ColorScheme-Background" style="fill:currentColor;fill-opacity:0.40;"/>
+                </g>
+            </g>
+        </svg>"##;
+
+        let tokens = AeroPaletteTokens::defaults_for(AeroProfile::DarkAero);
+        let buf = render_panel_9slice_rgba(
+            svg,
+            &tokens,
+            PanelEdge::Top,
+            FrameBorders::ONLY_BOTTOM,
+            120,
+            40,
+        )
+        .expect("render Oxicolor-like SVG");
+
+        let top_a = buf[((4 * 120) + 60) * 4 + 3];
+        let mid_a = buf[((18 * 120) + 60) * 4 + 3];
+        let bottom_a = buf[((38 * 120) + 60) * 4 + 3];
+        assert!(mid_a > 0, "el centro no debe quedar transparente tras el transform de layer1");
+        assert!(bottom_a > 0, "el borde inferior no debe quedar desplazado fuera del pixmap");
+        assert_ne!(top_a, mid_a, "el gradiente vertical debe generar variación real de textura/alfa");
     }
 }

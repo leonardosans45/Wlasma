@@ -5,7 +5,7 @@
 use std::process::ExitCode;
 
 use wlasma_ipc::{default_pipe_name, send_command, PanelMode, ShellCommand, ShellResponse};
-use wlasma_theme::{AeroProfile, KdeThemePackage};
+use wlasma_theme::{AeroProfile, FrameBorders, KdeThemePackage, PanelEdge};
 use wlasma_win32::{enable_dpi_awareness, inspect_taskbar_diagnostics};
 
 enum CliAction {
@@ -248,6 +248,21 @@ fn run_inspect_theme(path: &str, profile: Option<AeroProfile>) -> ExitCode {
         pkg.surface.margin_bottom,
         pkg.surface.blur_behind
     );
+    match pkg.render_panel_rgba(PanelEdge::Top, FrameBorders::ONLY_BOTTOM, 200, 40) {
+        Some(buf) => {
+            let center_idx = ((20 * 200) + 100) * 4;
+            let bottom_idx = ((38 * 200) + 100) * 4;
+            println!(
+                "Render 9-slice: ok (alpha_centro={}, alpha_borde_inf={}, rgb_centro=#{:02X}{:02X}{:02X})",
+                buf[center_idx + 3],
+                buf[bottom_idx + 3],
+                buf[center_idx],
+                buf[center_idx + 1],
+                buf[center_idx + 2]
+            );
+        }
+        None => println!("Render 9-slice: (no disponible)"),
+    }
     println!("Carpetas de iconos: {}", pkg.assets.icon_dirs.len());
     for dir in &pkg.assets.icon_dirs {
         println!("  - {}", dir.display());
