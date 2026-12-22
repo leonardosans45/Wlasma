@@ -348,12 +348,11 @@ unsafe extern "system" fn enum_refit_maximized_proc(hwnd: HWND, lparam: LPARAM) 
     .is_ok();
 
     let (pad_l, pad_t, pad_r, pad_b) = if dwm_ok {
-        (
-            (ext_rect.left - win_rect.left).clamp(0, 16),
-            (ext_rect.top - win_rect.top).clamp(0, 16),
-            (win_rect.right - ext_rect.right).clamp(0, 16),
-            (win_rect.bottom - ext_rect.bottom).clamp(0, 16),
-        )
+        let pl = (ext_rect.left - win_rect.left).clamp(0, 16);
+        let pt = (ext_rect.top - win_rect.top).clamp(0, 16).max(pl);
+        let pr = (win_rect.right - ext_rect.right).clamp(0, 16);
+        let pb = (win_rect.bottom - ext_rect.bottom).clamp(0, 16);
+        (pl, pt, pr, pb)
     } else {
         let pad = (ctx.workarea.left - win_rect.left).clamp(0, 16);
         (pad, pad, pad, pad)
