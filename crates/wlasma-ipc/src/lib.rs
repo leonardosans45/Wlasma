@@ -116,6 +116,8 @@ pub enum ShellCommand {
     },
     /// Cambio de modo (`bar` / `dock`) para un panel existente.
     SetPanelMode { panel_id: String, mode: PanelMode },
+    /// Cierra y elimina un panel existente de la sesión.
+    RemovePanel { panel_id: String },
     /// Lista todos los paneles registrados en la sesión.
     ListPanels,
     /// Solicitud de cierre limpio de la sesión de Wlasma.
@@ -136,6 +138,8 @@ pub enum ShellResponse {
     PanelCreated { panel: PanelInfo },
     /// Confirmación de cambio de modo de un panel.
     PanelModeUpdated { panel_id: String, mode: PanelMode },
+    /// Confirmación de cierre y eliminación de un panel.
+    PanelRemoved { panel_id: String },
     /// Lista de paneles registrados en la sesión.
     Panels { panels: Vec<PanelInfo> },
     /// Confirmación de inicio de cierre limpio de la sesión.
@@ -264,6 +268,9 @@ mod tests {
                 panel_id: "panel-1".to_string(),
                 mode: PanelMode::Dock,
             },
+            ShellCommand::RemovePanel {
+                panel_id: "panel-2".to_string(),
+            },
             ShellCommand::ListPanels,
             ShellCommand::Shutdown,
         ];
@@ -313,6 +320,9 @@ mod tests {
             ShellResponse::PanelModeUpdated {
                 panel_id: "panel-1".to_string(),
                 mode: PanelMode::Dock,
+            },
+            ShellResponse::PanelRemoved {
+                panel_id: "panel-2".to_string(),
             },
             ShellResponse::Panels {
                 panels: vec![sample_panel],

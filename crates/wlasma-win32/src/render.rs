@@ -623,7 +623,7 @@ pub(crate) fn update_bar_layer(hwnd: HWND, style: &BarThemeStyle) {
                 style.text_primary,
             );
 
-            if layout.theme_right > layout.theme_left + 24 {
+            if layout.theme_right > layout.theme_left + 80 {
                 composite_text_aa(
                     dst_pixels,
                     mask_pixels,

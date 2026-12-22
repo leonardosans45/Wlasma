@@ -31,6 +31,7 @@ fn print_usage() {
     println!("  wlasma-ctl [--pipe <nombre_pipe>] list-panels");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] create-panel <top|bottom> [--mode bar|dock] [--id <panel_id>]");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] set-panel-mode <panel_id> <bar|dock>");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] remove-panel <panel_id>");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] shutdown");
     println!("  wlasma-ctl inspect-theme <ruta_carpeta> [--profile light|dark]");
 }
@@ -125,6 +126,12 @@ fn parse_args() -> Result<Option<CliAction>, String> {
                 },
             }))
         }
+        "remove-panel" if positional.len() == 2 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::RemovePanel {
+                panel_id: positional[1].clone(),
+            },
+        })),
         "shutdown" if positional.len() == 1 => Ok(Some(CliAction::Ipc {
             pipe_name,
             command: ShellCommand::Shutdown,
@@ -144,6 +151,7 @@ fn parse_args() -> Result<Option<CliAction>, String> {
                 .to_string(),
         ),
         "set-panel-mode" => Err("uso: wlasma-ctl set-panel-mode <panel_id> <bar|dock>".to_string()),
+        "remove-panel" => Err("uso: wlasma-ctl remove-panel <panel_id>".to_string()),
         "inspect-theme" | "validate-theme" => {
             Err("uso: wlasma-ctl inspect-theme <ruta_carpeta> [--profile light|dark]".to_string())
         }
@@ -313,6 +321,10 @@ fn main() -> ExitCode {
             }
             Ok(ShellResponse::PanelModeUpdated { panel_id, mode }) => {
                 println!("PanelModeUpdated: {panel_id} -> {mode}");
+                ExitCode::SUCCESS
+            }
+            Ok(ShellResponse::PanelRemoved { panel_id }) => {
+                println!("PanelRemoved: {panel_id}");
                 ExitCode::SUCCESS
             }
             Ok(ShellResponse::Panels { panels }) => {

@@ -11,6 +11,12 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod host;
+pub use host::{
+    compute_multi_panel_layout, dock_float_margin_px, dock_width_for_screen, PanelHost,
+    PanelHostHandle,
+};
+
 mod pipe;
 pub use pipe::{serve_named_pipe, wake_named_pipe};
 
@@ -60,6 +66,7 @@ const MENU_ID_TOGGLE_DOCK: usize = 1001;
 const MENU_ID_CREATE_TOP_BAR: usize = 1002;
 const MENU_ID_CREATE_BOTTOM_BAR: usize = 1003;
 const MENU_ID_RESTORE_AND_EXIT: usize = 1004;
+const MENU_ID_CLOSE_PANEL: usize = 1005;
 
 /// Errores devueltos por las operaciones Win32 de Wlasma.
 #[derive(Debug, Error)]
@@ -222,14 +229,16 @@ pub enum ContextMenuAction {
     ToggleDockMode,
     CreateTopBar,
     CreateBottomBar,
+    CloseThisPanel,
     RestoreTaskbarAndExit,
 }
 
-fn menu_id_to_action(id: usize) -> Option<ContextMenuAction> {
+pub(crate) fn menu_id_to_action(id: usize) -> Option<ContextMenuAction> {
     match id {
         MENU_ID_TOGGLE_DOCK => Some(ContextMenuAction::ToggleDockMode),
         MENU_ID_CREATE_TOP_BAR => Some(ContextMenuAction::CreateTopBar),
         MENU_ID_CREATE_BOTTOM_BAR => Some(ContextMenuAction::CreateBottomBar),
+        MENU_ID_CLOSE_PANEL => Some(ContextMenuAction::CloseThisPanel),
         MENU_ID_RESTORE_AND_EXIT => Some(ContextMenuAction::RestoreTaskbarAndExit),
         _ => None,
     }

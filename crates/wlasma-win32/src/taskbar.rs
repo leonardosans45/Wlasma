@@ -9,18 +9,18 @@ use std::path::PathBuf;
 
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowLongPtrW, GetWindowPlacement,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SendMessageTimeoutW,
-    SetWindowPlacement, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, HWND_BROADCAST,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE, HWND_BROADCAST,
     SHOW_WINDOW_CMD, SMTO_ABORTIFHUNG, SMTO_NORMAL, SPIF_SENDCHANGE, SPI_GETWORKAREA,
-    SPI_SETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOWPLACEMENT, WM_SETTINGCHANGE,
-    WPF_ASYNCWINDOWPLACEMENT, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SPI_SETWORKAREA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_SETTINGCHANGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use crate::{Win32Error, WorkAreaRect};
@@ -193,14 +193,15 @@ pub fn notify_workarea_change(refit_maximized: bool) -> usize {
         return 0;
     }
 
-    if get_system_workarea().is_err() {
+    let Ok(workarea) = get_system_workarea() else {
         return 0;
-    }
+    };
 
     // SAFETY: Consulta el monitor principal en el origen `(0, 0)`.
     let primary_monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
 
     let mut ctx = RefitContext {
+        workarea,
         primary_monitor,
         self_pid: std::process::id(),
         refitted: 0,
@@ -218,9 +219,25 @@ pub fn notify_workarea_change(refit_maximized: bool) -> usize {
 }
 
 struct RefitContext {
+    workarea: WorkAreaRect,
     primary_monitor: HMONITOR,
     self_pid: u32,
     refitted: usize,
+}
+
+fn compute_refit_rect_with_pads(
+    workarea: WorkAreaRect,
+    pad_l: i32,
+    pad_t: i32,
+    pad_r: i32,
+    pad_b: i32,
+) -> WorkAreaRect {
+    WorkAreaRect {
+        left: workarea.left - pad_l,
+        top: workarea.top - pad_t,
+        right: workarea.right + pad_r,
+        bottom: workarea.bottom + pad_b,
+    }
 }
 
 #[allow(dead_code)]
@@ -235,12 +252,7 @@ fn compute_refit_rect(
         0
     };
 
-    WorkAreaRect {
-        left: workarea.left - overhang,
-        top: workarea.top - overhang,
-        right: workarea.right + overhang,
-        bottom: workarea.bottom + overhang,
-    }
+    compute_refit_rect_with_pads(workarea, overhang, overhang, overhang, overhang)
 }
 
 unsafe extern "system" fn enum_refit_maximized_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -281,26 +293,44 @@ unsafe extern "system" fn enum_refit_maximized_proc(hwnd: HWND, lparam: LPARAM) 
         }
     }
 
-    let mut wp = WINDOWPLACEMENT {
-        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-        ..Default::default()
-    };
-    if GetWindowPlacement(hwnd, &mut wp).is_err() {
+    let mut win_rect = RECT::default();
+    if GetWindowRect(hwnd, &mut win_rect).is_err() {
         return BOOL(1);
     }
 
-    // Re-maximizar vía `SetWindowPlacement` asíncrono para que DWM recalcule
-    // el rectángulo exacto contra el nuevo `SPI_SETWORKAREA` (Terminal, Chromium, Explorador).
-    let mut restore_wp = wp;
-    restore_wp.flags = WPF_ASYNCWINDOWPLACEMENT;
-    restore_wp.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+    let mut ext_rect = RECT::default();
+    let dwm_ok = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut ext_rect as *mut RECT as *mut c_void,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok();
 
-    let mut max_wp = wp;
-    max_wp.flags = WPF_ASYNCWINDOWPLACEMENT;
-    max_wp.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+    let (pad_l, pad_t, pad_r, pad_b) = if dwm_ok {
+        (
+            (ext_rect.left - win_rect.left).clamp(0, 16),
+            (ext_rect.top - win_rect.top).clamp(0, 16),
+            (win_rect.right - ext_rect.right).clamp(0, 16),
+            (win_rect.bottom - ext_rect.bottom).clamp(0, 16),
+        )
+    } else {
+        let pad = (ctx.workarea.left - win_rect.left).clamp(0, 16);
+        (pad, pad, pad, pad)
+    };
 
-    let _ = SetWindowPlacement(hwnd, &restore_wp);
-    if SetWindowPlacement(hwnd, &max_wp).is_ok() {
+    let target = compute_refit_rect_with_pads(ctx.workarea, pad_l, pad_t, pad_r, pad_b);
+    if SetWindowPos(
+        hwnd,
+        None,
+        target.left,
+        target.top,
+        target.width().max(1),
+        target.height().max(1),
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
+    )
+    .is_ok()
+    {
         ctx.refitted += 1;
     }
 
@@ -466,8 +496,8 @@ mod tests {
     use std::cell::Cell;
 
     use super::{
-        compute_refit_rect, format_workarea_backup, parse_workarea_backup,
-        resolve_backup_workarea, TaskbarSummary,
+        compute_refit_rect, compute_refit_rect_with_pads, format_workarea_backup,
+        parse_workarea_backup, resolve_backup_workarea, TaskbarSummary,
     };
     use crate::WorkAreaRect;
 
@@ -552,6 +582,15 @@ mod tests {
             }
         );
         assert_eq!(compute_refit_rect(wa, wa, false), wa);
+        assert_eq!(
+            compute_refit_rect_with_pads(wa, 8, 7, 8, 8),
+            WorkAreaRect {
+                left: -8,
+                top: 33,
+                right: 1544,
+                bottom: 872,
+            }
+        );
     }
 
     #[test]
