@@ -333,6 +333,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wlasma-ctl"
+version = "0.1.0"
+dependencies = [
+ "wlasma-ipc",
+]
+
+[[package]]
 name = "wlasma-ipc"
 version = "0.1.0"
 dependencies = [

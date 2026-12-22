@@ -1,18 +1,55 @@
-//! Mensajes IPC tipados y serializables para la comunicación interna de Wlasma.
+//! Mensajes IPC tipados y serializables (JSONL) para la comunicación local de Wlasma.
 
 #![forbid(unsafe_code)]
 
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+use std::thread;
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Errores de serialización/deserialización de mensajes IPC.
+/// Nombre base del Named Pipe de Wlasma cuando no se dispone de usuario de sesión.
+pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\wlasma-session-ipc";
+
+const ERROR_PIPE_BUSY: i32 = 231;
+const CLIENT_CONNECT_RETRIES: usize = 10;
+const CLIENT_RETRY_DELAY_MS: u64 = 30;
+
+/// Devuelve el nombre de Named Pipe por defecto asociado a la sesión del usuario actual.
+pub fn default_pipe_name() -> String {
+    match std::env::var("USERNAME") {
+        Ok(user) => {
+            let sanitized: String = user
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if sanitized.is_empty() {
+                DEFAULT_PIPE_NAME.to_string()
+            } else {
+                format!(r"\\.\pipe\wlasma-session-{sanitized}")
+            }
+        }
+        Err(_) => DEFAULT_PIPE_NAME.to_string(),
+    }
+}
+
+/// Errores de serialización/deserialización y transporte IPC.
 #[derive(Debug, Error)]
 pub enum IpcError {
     #[error("error de serialización JSON en IPC: {0}")]
     Json(#[from] serde_json::Error),
+
+    #[error("mensaje IPC vacío")]
+    EmptyMessage,
+
+    #[error("error de E/S en Named Pipe: {0}")]
+    Io(#[from] std::io::Error),
 }
 
-/// Comandos que los módulos de Wlasma pueden enviar al proceso de sesión.
+/// Comandos que los módulos o `wlasma-ctl` pueden enviar al proceso de sesión.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ShellCommand {
@@ -22,6 +59,36 @@ pub enum ShellCommand {
     LaunchApp { target: String },
     /// Solicitud de cierre limpio de la sesión de Wlasma.
     Shutdown,
+}
+
+/// Respuestas devueltas por `wlasma-session` tras procesar un `ShellCommand`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ShellResponse {
+    /// Respuesta a `ShellCommand::Ping`.
+    Pong,
+    /// Confirmación de lanzamiento de una aplicación.
+    Launched { target: String },
+    /// Confirmación de inicio de cierre limpio de la sesión.
+    ShuttingDown,
+    /// Error al procesar o ejecutar un comando.
+    Error { message: String },
+}
+
+/// Codifica cualquier mensaje serializable como una línea JSONL terminada en `\n`.
+pub fn encode_jsonl<T: Serialize>(value: &T) -> Result<String, IpcError> {
+    let mut line = serde_json::to_string(value)?;
+    line.push('\n');
+    Ok(line)
+}
+
+/// Decodifica una línea JSONL recortando saltos de línea finales (`\r\n` / `\n`).
+pub fn decode_jsonl<T: DeserializeOwned>(line: &str) -> Result<T, IpcError> {
+    let trimmed = line.trim_end_matches(&['\r', '\n'][..]).trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::EmptyMessage);
+    }
+    Ok(serde_json::from_str(trimmed)?)
 }
 
 impl ShellCommand {
@@ -34,14 +101,82 @@ impl ShellCommand {
     pub fn from_json(raw: &str) -> Result<Self, IpcError> {
         Ok(serde_json::from_str(raw)?)
     }
+
+    /// Serializa el comando como una línea JSONL terminada en `\n`.
+    pub fn to_jsonl(&self) -> Result<String, IpcError> {
+        encode_jsonl(self)
+    }
+
+    /// Deserializa un comando desde una línea JSONL.
+    pub fn from_jsonl(line: &str) -> Result<Self, IpcError> {
+        decode_jsonl(line)
+    }
+}
+
+impl ShellResponse {
+    /// Serializa la respuesta a JSON.
+    pub fn to_json(&self) -> Result<String, IpcError> {
+        Ok(serde_json::to_string(self)?)
+    }
+
+    /// Deserializa una respuesta desde una cadena JSON.
+    pub fn from_json(raw: &str) -> Result<Self, IpcError> {
+        Ok(serde_json::from_str(raw)?)
+    }
+
+    /// Serializa la respuesta como una línea JSONL terminada en `\n`.
+    pub fn to_jsonl(&self) -> Result<String, IpcError> {
+        encode_jsonl(self)
+    }
+
+    /// Deserializa una respuesta desde una línea JSONL.
+    pub fn from_jsonl(line: &str) -> Result<Self, IpcError> {
+        decode_jsonl(line)
+    }
+}
+
+/// Envía un `ShellCommand` al Named Pipe de `wlasma-session` y devuelve su `ShellResponse`.
+pub fn send_command(pipe_name: &str, command: &ShellCommand) -> Result<ShellResponse, IpcError> {
+    let mut file = open_pipe_with_retry(pipe_name)?;
+    let payload = command.to_jsonl()?;
+    file.write_all(payload.as_bytes())?;
+    file.flush()?;
+
+    let mut reader = BufReader::new(file);
+    let mut response_line = String::new();
+    let bytes_read = reader.read_line(&mut response_line)?;
+    if bytes_read == 0 {
+        return Err(IpcError::EmptyMessage);
+    }
+
+    ShellResponse::from_jsonl(&response_line)
+}
+
+fn open_pipe_with_retry(pipe_name: &str) -> Result<std::fs::File, IpcError> {
+    let mut last_err = None;
+
+    for attempt in 0..CLIENT_CONNECT_RETRIES {
+        match OpenOptions::new().read(true).write(true).open(pipe_name) {
+            Ok(file) => return Ok(file),
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                last_err = Some(err);
+                if attempt + 1 < CLIENT_CONNECT_RETRIES {
+                    thread::sleep(Duration::from_millis(CLIENT_RETRY_DELAY_MS));
+                }
+            }
+            Err(err) => return Err(IpcError::Io(err)),
+        }
+    }
+
+    Err(IpcError::Io(last_err.expect("al menos un reintento ejecutado")))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::ShellCommand;
+    use super::{default_pipe_name, IpcError, ShellCommand, ShellResponse};
 
     #[test]
-    fn roundtrip_all_variants() {
+    fn roundtrip_commands_jsonl() {
         let cases = [
             ShellCommand::Ping,
             ShellCommand::LaunchApp {
@@ -51,9 +186,43 @@ mod tests {
         ];
 
         for cmd in cases {
-            let encoded = cmd.to_json().expect("serialización válida");
-            let decoded = ShellCommand::from_json(&encoded).expect("deserialización válida");
+            let encoded = cmd.to_jsonl().expect("serialización JSONL válida");
+            assert!(encoded.ends_with('\n'));
+            let decoded = ShellCommand::from_jsonl(&encoded).expect("deserialización JSONL válida");
             assert_eq!(decoded, cmd);
         }
+    }
+
+    #[test]
+    fn roundtrip_responses_jsonl_with_crlf() {
+        let cases = [
+            ShellResponse::Pong,
+            ShellResponse::Launched {
+                target: "calc.exe".to_string(),
+            },
+            ShellResponse::ShuttingDown,
+            ShellResponse::Error {
+                message: "fallo de prueba".to_string(),
+            },
+        ];
+
+        for resp in cases {
+            let encoded = format!("{}\r\n", resp.to_json().expect("serialización válida"));
+            let decoded = ShellResponse::from_jsonl(&encoded).expect("deserialización válida");
+            assert_eq!(decoded, resp);
+        }
+    }
+
+    #[test]
+    fn reject_empty_jsonl_message() {
+        assert!(matches!(
+            ShellCommand::from_jsonl("  \r\n"),
+            Err(IpcError::EmptyMessage)
+        ));
+    }
+
+    #[test]
+    fn default_pipe_name_has_win32_prefix() {
+        assert!(default_pipe_name().starts_with(r"\\.\pipe\wlasma-session-"));
     }
 }

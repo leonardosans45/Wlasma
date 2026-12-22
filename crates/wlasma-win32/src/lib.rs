@@ -7,9 +7,12 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::mem::size_of;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
+
+mod pipe;
+pub use pipe::{serve_named_pipe, wake_named_pipe};
 
 use thiserror::Error;
 use windows::core::w;
@@ -62,6 +65,15 @@ pub enum Win32Error {
 
     #[error("error en el bucle de mensajes Win32")]
     MessageLoopFailed,
+
+    #[error("falló al crear el Named Pipe: {0}")]
+    PipeCreationFailed(windows::core::Error),
+
+    #[error("falló al aceptar conexión en el Named Pipe: {0}")]
+    PipeConnectFailed(windows::core::Error),
+
+    #[error("falló una operación de E/S en el Named Pipe: {0}")]
+    PipeIoFailed(windows::core::Error),
 
     #[error("el objetivo para lanzar la aplicación está vacío")]
     EmptyTarget,
@@ -459,6 +471,9 @@ pub fn launch_app(target: &str) -> Result<u32, Win32Error> {
     }
 
     let child = Command::new(trimmed)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|source| Win32Error::LaunchFailed {
             target: trimmed.to_string(),

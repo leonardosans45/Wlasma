@@ -10,10 +10,11 @@ En esta etapa (**Día 0**), el repositorio contiene únicamente la base funciona
 
 | Crate | Propósito | `unsafe` |
 | --- | --- | --- |
-| `crates/wlasma-win32` | Único crate con código `unsafe`: wrappers de Win32 API (`SHAppBarMessage`, métricas de pantalla) y lanzamiento de procesos (`launch_app`). | Sí (encapsulado) |
-| `crates/wlasma-ipc` | Mensajes tipados serializables (`ShellCommand`: `Ping`, `LaunchApp { target }`, `Shutdown`). | Prohibido (`#![forbid(unsafe_code)]`) |
+| `crates/wlasma-win32` | Único crate con código `unsafe`: wrappers de Win32 API (`SHAppBarMessage`, Named Pipe server, métricas de pantalla) y lanzamiento de procesos (`launch_app`). | Sí (encapsulado) |
+| `crates/wlasma-ipc` | Mensajes tipados JSONL (`ShellCommand`, `ShellResponse`) y cliente de Named Pipe. | Prohibido (`#![forbid(unsafe_code)]`) |
 | `crates/wlasma-theme` | Stub vacío con el struct placeholder `KdeThemePackage` para futura lectura de paquetes de la KDE Store. | Prohibido (`#![forbid(unsafe_code)]`) |
-| `crates/wlasma-session` | Binario ejecutable principal (shell mínimo del Día 0 que registra/libera el workarea en modo stub seguro y sale limpiamente). | Prohibido (`#![forbid(unsafe_code)]`) |
+| `crates/wlasma-session` | Binario ejecutable principal (AppBar Win32 + servidor IPC Named Pipe). | Prohibido (`#![forbid(unsafe_code)]`) |
+| `crates/wlasma-ctl` | CLI ligero para enviar `ping`, `launch <target>` y `shutdown` a `wlasma-session`. | Prohibido (`#![forbid(unsafe_code)]`) |
 
 ## Contexto y referencias (para hitos posteriores)
 
@@ -29,11 +30,15 @@ En esta etapa (**Día 0**), el repositorio contiene únicamente la base funciona
 
 ```powershell
 cargo check --workspace
-cargo run -p wlasma-session
+cargo build --workspace
+.\target\debug\wlasma-session.exe
+.\target\debug\wlasma-ctl.exe ping
+.\target\debug\wlasma-ctl.exe launch notepad
+.\target\debug\wlasma-ctl.exe shutdown
 ```
 
 ## Siguientes hitos
 
-- **Hito 1 (implementado en `feat/hito1-win32-workarea`):** Ventana AppBar Win32 sin bordes, reserva real de workarea con `SHAppBarMessage` y liberación reversible vía `Drop` + `Ctrl+C`.
-- **Hito 2:** IPC real (Named Pipes) sobre `wlasma-ipc`.
+- **Hito 1 (cerrado en `v0.1.0-hito1`):** Ventana AppBar Win32 sin bordes, reserva real de workarea con `SHAppBarMessage` y liberación reversible vía `Drop` + `Ctrl+C`.
+- **Hito 2 (implementado en `feat/hito2-ipc-commands`):** IPC local real con Named Pipes (JSONL), servidor integrado en `wlasma-session` y CLI `wlasma-ctl`.
 - **Hito 3:** Parser de paquetes de la KDE Store (`.colors`, `metadata.json`, SVGs) en `wlasma-theme`.
