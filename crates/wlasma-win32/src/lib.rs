@@ -13,15 +13,18 @@ use std::sync::{Arc, Mutex};
 
 mod host;
 pub use host::{
-    compute_multi_panel_layout, dock_float_margin_px, dock_width_for_screen, PanelHost,
-    PanelHostHandle,
+    compute_multi_panel_layout, compute_multi_panel_layout_detailed, dock_float_margin_px,
+    dock_width_for_screen, PanelHost, PanelHostHandle,
 };
 
 mod pipe;
 pub use pipe::{serve_named_pipe, wake_named_pipe};
 
 mod render;
-pub use render::{BarColor, BarThemeStyle, BRAND_ITEM_WIDTH_PX, CLOCK_ITEM_WIDTH_PX};
+pub use render::{
+    BarColor, BarThemeStyle, PanelMenuState, RenderSlot, RenderSlotKind, BRAND_ITEM_WIDTH_PX,
+    CLOCK_ITEM_WIDTH_PX,
+};
 
 mod taskbar;
 pub use taskbar::{
@@ -29,6 +32,12 @@ pub use taskbar::{
     notify_workarea_change_for, restore_native_taskbar, restore_native_taskbar_and_workarea,
     set_system_workarea, set_system_workarea_silent, NativeTaskbarGuard, TaskbarDiagnostics,
     TaskbarSummary,
+};
+
+mod winwatch;
+pub use winwatch::{
+    activate_or_toggle_window, enumerate_task_windows, extract_app_icon_rgba, IconBitmapRgba,
+    NativeWindowInfo,
 };
 
 use thiserror::Error;
@@ -42,8 +51,8 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Shell::{
-    SHAppBarMessage, ABE_BOTTOM, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS,
-    APPBARDATA,
+    SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE,
+    ABM_SETPOS, APPBARDATA,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -68,6 +77,28 @@ const MENU_ID_CREATE_TOP_BAR: usize = 1002;
 const MENU_ID_CREATE_BOTTOM_BAR: usize = 1003;
 const MENU_ID_RESTORE_AND_EXIT: usize = 1004;
 const MENU_ID_CLOSE_PANEL: usize = 1005;
+const MENU_ID_MOVE_TOP: usize = 1010;
+const MENU_ID_MOVE_BOTTOM: usize = 1011;
+const MENU_ID_MOVE_LEFT: usize = 1012;
+const MENU_ID_MOVE_RIGHT: usize = 1013;
+const MENU_ID_TOGGLE_EDIT_MODE: usize = 1030;
+const MENU_ID_TOGGLE_CLOCK_CENTER: usize = 1031;
+const MENU_ID_TOGGLE_TASK_LABELS: usize = 1032;
+const MENU_ID_TOGGLE_TASK_ICONS: usize = 1033;
+const MENU_ID_TOGGLE_TASK_GROUP: usize = 1034;
+const MENU_ID_TOGGLE_TASK_PINNED: usize = 1035;
+const MENU_ID_TOGGLE_AUTO_HIDE: usize = 1036;
+const MENU_ID_TOGGLE_W_LAUNCHER: usize = 1040;
+const MENU_ID_TOGGLE_W_TASKS: usize = 1041;
+const MENU_ID_TOGGLE_W_SEARCH: usize = 1042;
+const MENU_ID_TOGGLE_W_STATUS: usize = 1043;
+const MENU_ID_TOGGLE_W_CLOCK: usize = 1044;
+const MENU_ID_TOGGLE_W_SYSTRAY: usize = 1045;
+const MENU_ID_SLOT_MOVE_START: usize = 1050;
+const MENU_ID_SLOT_MOVE_CENTER: usize = 1051;
+const MENU_ID_SLOT_MOVE_END: usize = 1052;
+const MENU_ID_SLOT_REMOVE: usize = 1053;
+const MENU_ID_RESET_NATIVE_BAR: usize = 1060;
 
 /// Errores devueltos por las operaciones Win32 de Wlasma.
 #[derive(Debug, Error)]
@@ -158,13 +189,17 @@ impl fmt::Display for WorkAreaRect {
 pub enum AppBarEdge {
     Top,
     Bottom,
+    Left,
+    Right,
 }
 
 impl AppBarEdge {
-    fn to_u32(self) -> u32 {
+    pub(crate) fn to_u32(self) -> u32 {
         match self {
             AppBarEdge::Top => ABE_TOP,
             AppBarEdge::Bottom => ABE_BOTTOM,
+            AppBarEdge::Left => ABE_LEFT,
+            AppBarEdge::Right => ABE_RIGHT,
         }
     }
 }
@@ -174,6 +209,8 @@ impl fmt::Display for AppBarEdge {
         match self {
             AppBarEdge::Top => write!(f, "Top"),
             AppBarEdge::Bottom => write!(f, "Bottom"),
+            AppBarEdge::Left => write!(f, "Left"),
+            AppBarEdge::Right => write!(f, "Right"),
         }
     }
 }
@@ -224,22 +261,94 @@ impl AppBarThemeHandle {
     }
 }
 
+/// Calcula el borde de pantalla más cercano al cursor para drag-to-move libre.
+pub fn snap_edge_from_cursor(x: i32, y: i32, screen_w: i32, screen_h: i32) -> AppBarEdge {
+    let sw = screen_w.max(1) as f32;
+    let sh = screen_h.max(1) as f32;
+    let d_top = (y as f32 / sh).max(0.0);
+    let d_bottom = ((sh - y as f32) / sh).max(0.0);
+    let d_left = (x as f32 / sw).max(0.0);
+    let d_right = ((sw - x as f32) / sw).max(0.0);
+
+    let mut best = (AppBarEdge::Top, d_top);
+    for cand in [
+        (AppBarEdge::Bottom, d_bottom),
+        (AppBarEdge::Left, d_left),
+        (AppBarEdge::Right, d_right),
+    ] {
+        if cand.1 < best.1 {
+            best = cand;
+        }
+    }
+    best.0
+}
+
 /// Acciones disponibles en el menú contextual estilo KDE Plasma de la barra.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextMenuAction {
+    ToggleEditMode,
     ToggleDockMode,
+    ToggleAutoHide,
+    MoveToEdge(AppBarEdge),
+    ToggleWidgetKind(String),
+    ToggleClockCentered,
+    ToggleTaskLabels,
+    ToggleTaskIcons,
+    ToggleTaskGroupByApp,
+    ToggleTaskShowPinned,
+    MoveClickedSlot { slot_id: String, zone: String },
+    RemoveClickedSlot { slot_id: String },
     CreateTopBar,
     CreateBottomBar,
     CloseThisPanel,
+    ResetToNativeBar,
     RestoreTaskbarAndExit,
 }
 
 pub(crate) fn menu_id_to_action(id: usize) -> Option<ContextMenuAction> {
+    menu_id_to_action_with_slot(id, None)
+}
+
+pub(crate) fn menu_id_to_action_with_slot(
+    id: usize,
+    clicked_slot: Option<String>,
+) -> Option<ContextMenuAction> {
     match id {
+        MENU_ID_TOGGLE_EDIT_MODE => Some(ContextMenuAction::ToggleEditMode),
         MENU_ID_TOGGLE_DOCK => Some(ContextMenuAction::ToggleDockMode),
+        MENU_ID_TOGGLE_AUTO_HIDE => Some(ContextMenuAction::ToggleAutoHide),
+        MENU_ID_MOVE_TOP => Some(ContextMenuAction::MoveToEdge(AppBarEdge::Top)),
+        MENU_ID_MOVE_BOTTOM => Some(ContextMenuAction::MoveToEdge(AppBarEdge::Bottom)),
+        MENU_ID_MOVE_LEFT => Some(ContextMenuAction::MoveToEdge(AppBarEdge::Left)),
+        MENU_ID_MOVE_RIGHT => Some(ContextMenuAction::MoveToEdge(AppBarEdge::Right)),
+        MENU_ID_TOGGLE_W_LAUNCHER => Some(ContextMenuAction::ToggleWidgetKind("launcher".into())),
+        MENU_ID_TOGGLE_W_TASKS => Some(ContextMenuAction::ToggleWidgetKind("task_list".into())),
+        MENU_ID_TOGGLE_W_SEARCH => Some(ContextMenuAction::ToggleWidgetKind("search".into())),
+        MENU_ID_TOGGLE_W_STATUS => Some(ContextMenuAction::ToggleWidgetKind("system_status".into())),
+        MENU_ID_TOGGLE_W_CLOCK => Some(ContextMenuAction::ToggleWidgetKind("clock".into())),
+        MENU_ID_TOGGLE_W_SYSTRAY => Some(ContextMenuAction::ToggleWidgetKind("systray".into())),
+        MENU_ID_TOGGLE_CLOCK_CENTER => Some(ContextMenuAction::ToggleClockCentered),
+        MENU_ID_TOGGLE_TASK_LABELS => Some(ContextMenuAction::ToggleTaskLabels),
+        MENU_ID_TOGGLE_TASK_ICONS => Some(ContextMenuAction::ToggleTaskIcons),
+        MENU_ID_TOGGLE_TASK_GROUP => Some(ContextMenuAction::ToggleTaskGroupByApp),
+        MENU_ID_TOGGLE_TASK_PINNED => Some(ContextMenuAction::ToggleTaskShowPinned),
+        MENU_ID_SLOT_MOVE_START => clicked_slot.map(|slot_id| ContextMenuAction::MoveClickedSlot {
+            slot_id,
+            zone: "start".into(),
+        }),
+        MENU_ID_SLOT_MOVE_CENTER => clicked_slot.map(|slot_id| ContextMenuAction::MoveClickedSlot {
+            slot_id,
+            zone: "center".into(),
+        }),
+        MENU_ID_SLOT_MOVE_END => clicked_slot.map(|slot_id| ContextMenuAction::MoveClickedSlot {
+            slot_id,
+            zone: "end".into(),
+        }),
+        MENU_ID_SLOT_REMOVE => clicked_slot.map(|slot_id| ContextMenuAction::RemoveClickedSlot { slot_id }),
         MENU_ID_CREATE_TOP_BAR => Some(ContextMenuAction::CreateTopBar),
         MENU_ID_CREATE_BOTTOM_BAR => Some(ContextMenuAction::CreateBottomBar),
         MENU_ID_CLOSE_PANEL => Some(ContextMenuAction::CloseThisPanel),
+        MENU_ID_RESET_NATIVE_BAR => Some(ContextMenuAction::ResetToNativeBar),
         MENU_ID_RESTORE_AND_EXIT => Some(ContextMenuAction::RestoreTaskbarAndExit),
         _ => None,
     }
@@ -317,6 +426,37 @@ fn compute_exclusive_rects(
                     top: 0,
                     right: screen_w,
                     bottom: top,
+                },
+            )
+        }
+        AppBarEdge::Left => (
+            WorkAreaRect {
+                left: 0,
+                top: 0,
+                right: height_px,
+                bottom: screen_h,
+            },
+            WorkAreaRect {
+                left: height_px,
+                top: 0,
+                right: screen_w,
+                bottom: screen_h,
+            },
+        ),
+        AppBarEdge::Right => {
+            let left = (screen_w - height_px).max(0);
+            (
+                WorkAreaRect {
+                    left,
+                    top: 0,
+                    right: screen_w,
+                    bottom: screen_h,
+                },
+                WorkAreaRect {
+                    left: 0,
+                    top: 0,
+                    right: left,
+                    bottom: screen_h,
                 },
             )
         }
@@ -430,6 +570,18 @@ impl AppBarWindow {
                         right: screen_w,
                         bottom: screen_h,
                     },
+                    AppBarEdge::Left => RECT {
+                        left: 0,
+                        top: 0,
+                        right: height_px,
+                        bottom: screen_h,
+                    },
+                    AppBarEdge::Right => RECT {
+                        left: (screen_w - height_px).max(0),
+                        top: 0,
+                        right: screen_w,
+                        bottom: screen_h,
+                    },
                 };
 
                 // SAFETY: `abd` está registrado y contiene el rectángulo y borde deseados.
@@ -439,6 +591,8 @@ impl AppBarWindow {
                 match edge {
                     AppBarEdge::Top => abd.rc.bottom = abd.rc.top + height_px,
                     AppBarEdge::Bottom => abd.rc.top = abd.rc.bottom - height_px,
+                    AppBarEdge::Left => abd.rc.right = abd.rc.left + height_px,
+                    AppBarEdge::Right => abd.rc.left = abd.rc.right - height_px,
                 }
                 // SAFETY: Se fija la posición final tras ajustar la altura según el protocolo de AppBar.
                 unsafe {
@@ -911,6 +1065,18 @@ unsafe extern "system" fn appbar_wnd_proc(
                                             right: screen_w,
                                             bottom: screen_h,
                                         },
+                                        AppBarEdge::Left => RECT {
+                                            left: 0,
+                                            top: 0,
+                                            right: style.bar_height_px,
+                                            bottom: screen_h,
+                                        },
+                                        AppBarEdge::Right => RECT {
+                                            left: (screen_w - style.bar_height_px).max(0),
+                                            top: 0,
+                                            right: screen_w,
+                                            bottom: screen_h,
+                                        },
                                     },
                                     ..Default::default()
                                 };
@@ -919,6 +1085,10 @@ unsafe extern "system" fn appbar_wnd_proc(
                                     AppBarEdge::Top => abd.rc.bottom = abd.rc.top + style.bar_height_px,
                                     AppBarEdge::Bottom => {
                                         abd.rc.top = abd.rc.bottom - style.bar_height_px
+                                    }
+                                    AppBarEdge::Left => abd.rc.right = abd.rc.left + style.bar_height_px,
+                                    AppBarEdge::Right => {
+                                        abd.rc.left = abd.rc.right - style.bar_height_px
                                     }
                                 }
                                 SHAppBarMessage(ABM_SETPOS, &mut abd);
@@ -971,6 +1141,11 @@ pub fn scale_for_system_dpi(logical_px: i32) -> i32 {
     } else {
         (logical_px * dpi + 48) / 96
     }
+}
+
+/// Altura en píxeles físicos del monitor principal.
+pub fn primary_screen_height() -> i32 {
+    query_primary_screen_size().map(|(_, h)| h).unwrap_or(1080)
 }
 
 /// Lanza una aplicación externa usando `std::process::Command` y devuelve su PID.

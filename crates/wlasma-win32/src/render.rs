@@ -10,7 +10,8 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
     SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER,
     FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -40,6 +41,58 @@ impl BarColor {
     }
 }
 
+/// Tipo visual de un slot de widget dentro del renderizado por zonas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderSlotKind {
+    Launcher,
+    Search,
+    TaskItem {
+        active: bool,
+        running: bool,
+        show_active_indicator: bool,
+    },
+    Clock {
+        show_seconds: bool,
+        show_date: bool,
+    },
+    SystemStatus,
+    Systray,
+    Separator,
+    Spacer,
+}
+
+/// Slot ya posicionado listo para dibujarse en `render_bar_backdrop` / `update_bar_layer`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderSlot {
+    pub widget_id: String,
+    pub label: String,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub kind: RenderSlotKind,
+    pub sprite_rgba_premul: Option<(u32, u32, Vec<u8>)>,
+    pub icon_rgba_premul: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// Estado booleano de los elementos del panel para reflejar marcas `MF_CHECKED`
+/// en el menú contextual de Modo Edición estilo KDE Plasma.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PanelMenuState {
+    pub has_launcher: bool,
+    pub has_task_list: bool,
+    pub has_search: bool,
+    pub has_system_status: bool,
+    pub has_clock: bool,
+    pub has_systray: bool,
+    pub clock_centered: bool,
+    pub task_show_labels: bool,
+    pub task_show_icons: bool,
+    pub task_show_pinned: bool,
+    pub task_group_by_app: bool,
+    pub auto_hide: bool,
+}
+
 /// Estilo visual activo de la barra AppBar, derivado directamente del paquete de tema KDE Store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarThemeStyle {
@@ -61,6 +114,10 @@ pub struct BarThemeStyle {
     pub capsule_radius: f32,
     /// Altura física de la barra calculada desde las métricas del tema.
     pub bar_height_px: i32,
+    /// Ancho explícito del panel en px físicos (para `fit_content` / `fixed_px` / `percent` en Dock).
+    pub panel_width_px: Option<i32>,
+    /// Margen flotante explícito en px físicos para modo Dock.
+    pub float_margin_px: Option<i32>,
     /// Padding interno (desde `hint-*-margin` del tema — nunca hueco externo).
     pub padding_left: i32,
     pub padding_top: i32,
@@ -72,6 +129,16 @@ pub struct BarThemeStyle {
     pub brand_item_rgba_premul: Option<(u32, u32, Vec<u8>)>,
     /// Sprite 9-slice RGBA premultiplicado desde `widgets/tasks.svg[z]` para el reloj.
     pub clock_item_rgba_premul: Option<(u32, u32, Vec<u8>)>,
+    /// Slots posicionados por zonas (`start`/`center`/`end`). Si está vacío, usa el modo clásico.
+    pub slots: Vec<RenderSlot>,
+    /// Si es `true`, una lista de `slots` vacía renderiza una barra limpia sin fallback clásico.
+    pub use_zone_slots: bool,
+    /// Indica si el panel está en Modo Edición (muestra borde resaltado).
+    pub edit_mode: bool,
+    /// Si es `true`, el panel se oculta automáticamente y no reduce el workarea del escritorio.
+    pub auto_hide: bool,
+    /// Estado de checkboxes para el menú contextual de Modo Edición.
+    pub menu_state: PanelMenuState,
 }
 
 impl Default for BarThemeStyle {
@@ -91,6 +158,8 @@ impl Default for BarThemeStyle {
             outer_radius: 8.0,
             capsule_radius: 6.0,
             bar_height_px: 40,
+            panel_width_px: None,
+            float_margin_px: None,
             padding_left: 8,
             padding_top: 4,
             padding_right: 8,
@@ -98,6 +167,11 @@ impl Default for BarThemeStyle {
             panel_rgba_premul: None,
             brand_item_rgba_premul: None,
             clock_item_rgba_premul: None,
+            slots: Vec::new(),
+            use_zone_slots: false,
+            edit_mode: false,
+            auto_hide: false,
+            menu_state: PanelMenuState::default(),
         }
     }
 }
@@ -109,14 +183,28 @@ impl BarThemeStyle {
     }
 }
 
-/// Formatea la hora y fecha local del sistema (`HH:MM:SS  DD/MM/YYYY`).
-pub(crate) fn format_local_clock() -> String {
+/// Formatea la hora y fecha local del sistema según opciones de reloj.
+pub(crate) fn format_local_clock_opts(show_seconds: bool, show_date: bool) -> String {
     // SAFETY: `GetLocalTime` no tiene precondiciones inseguras y solo rellena `SYSTEMTIME`.
     let st = unsafe { GetLocalTime() };
-    format!(
-        "{:02}:{:02}:{:02}  {:02}/{:02}/{:04}",
-        st.wHour, st.wMinute, st.wSecond, st.wDay, st.wMonth, st.wYear
-    )
+    match (show_seconds, show_date) {
+        (true, true) => format!(
+            "{:02}:{:02}:{:02}  {:02}/{:02}/{:04}",
+            st.wHour, st.wMinute, st.wSecond, st.wDay, st.wMonth, st.wYear
+        ),
+        (false, true) => format!(
+            "{:02}:{:02}  {:02}/{:02}/{:04}",
+            st.wHour, st.wMinute, st.wDay, st.wMonth, st.wYear
+        ),
+        (true, false) => format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond),
+        (false, false) => format!("{:02}:{:02}", st.wHour, st.wMinute),
+    }
+}
+
+/// Formatea la hora y fecha local del sistema (`HH:MM:SS  DD/MM/YYYY`).
+#[cfg(test)]
+pub(crate) fn format_local_clock() -> String {
+    format_local_clock_opts(true, true)
 }
 
 /// Distancia con signo (SDF) de un punto a un rectángulo redondeado.
@@ -395,6 +483,147 @@ pub(crate) fn render_bar_backdrop(
         );
     }
 
+    if style.edit_mode {
+        let bw = 2.0;
+        let c = style.accent_focus;
+        fill_rounded_rect(pixels, width, height, 0.0, 0.0, width as f32, bw, 0.0, c, 0.90, None);
+        fill_rounded_rect(pixels, width, height, 0.0, (height as f32 - bw).max(0.0), width as f32, height as f32, 0.0, c, 0.90, None);
+        fill_rounded_rect(pixels, width, height, 0.0, 0.0, bw, height as f32, 0.0, c, 0.90, None);
+        fill_rounded_rect(pixels, width, height, (width as f32 - bw).max(0.0), 0.0, width as f32, height as f32, 0.0, c, 0.90, None);
+    }
+
+    if style.use_zone_slots || !style.slots.is_empty() {
+        for slot in &style.slots {
+            let sw = slot.right - slot.left;
+            let sh = slot.bottom - slot.top;
+            if sw <= 0 || sh <= 0 {
+                continue;
+            }
+            match slot.kind {
+                RenderSlotKind::Spacer => {}
+                RenderSlotKind::Separator => {
+                    let cx = (slot.left + slot.right) / 2;
+                    let top = (slot.top + 4).min(slot.bottom);
+                    let bottom = (slot.bottom - 4).max(top);
+                    fill_rounded_rect(
+                        pixels,
+                        width,
+                        height,
+                        cx as f32,
+                        top as f32,
+                        (cx + 1) as f32,
+                        bottom as f32,
+                        0.0,
+                        style.glass_border,
+                        0.55,
+                        None,
+                    );
+                }
+                RenderSlotKind::Launcher => {
+                    if let Some((tw, th, ref rgba)) = slot.sprite_rgba_premul {
+                        blit_rgba_premul_over_bgra(
+                            pixels, width, height, slot.left, slot.top, tw, th, rgba,
+                        );
+                    } else {
+                        fill_rounded_rect(
+                            pixels,
+                            width,
+                            height,
+                            slot.left as f32,
+                            slot.top as f32,
+                            slot.right as f32,
+                            slot.bottom as f32,
+                            cap_r,
+                            style.surface_button,
+                            0.55,
+                            Some((style.accent_focus, 1.0, 0.45)),
+                        );
+                    }
+                    let dot_cy = (slot.top + slot.bottom) as f32 * 0.5;
+                    fill_circle(
+                        pixels,
+                        width,
+                        height,
+                        (slot.left + 15) as f32,
+                        dot_cy,
+                        4.0,
+                        style.accent_selection,
+                        1.0,
+                    );
+                }
+                RenderSlotKind::TaskItem {
+                    active,
+                    running,
+                    show_active_indicator,
+                } => {
+                    if let Some((tw, th, ref rgba)) = slot.sprite_rgba_premul {
+                        blit_rgba_premul_over_bgra(
+                            pixels, width, height, slot.left, slot.top, tw, th, rgba,
+                        );
+                    } else {
+                        let fill_alpha = if active { 0.72 } else { 0.42 };
+                        let border_alpha = if active { 0.75 } else { 0.25 };
+                        fill_rounded_rect(
+                            pixels,
+                            width,
+                            height,
+                            slot.left as f32,
+                            slot.top as f32,
+                            slot.right as f32,
+                            slot.bottom as f32,
+                            cap_r,
+                            style.surface_button,
+                            fill_alpha,
+                            Some((style.accent_focus, 1.0, border_alpha)),
+                        );
+                    }
+                    if show_active_indicator && (active || running) {
+                        let ind_w = if active { (sw / 2).max(12) } else { 6 };
+                        let ind_l = slot.left + (sw - ind_w) / 2;
+                        fill_rounded_rect(
+                            pixels,
+                            width,
+                            height,
+                            ind_l as f32,
+                            (slot.bottom - 3) as f32,
+                            (ind_l + ind_w) as f32,
+                            (slot.bottom - 1) as f32,
+                            1.0,
+                            style.accent_selection,
+                            if active { 1.0 } else { 0.75 },
+                            None,
+                        );
+                    }
+                }
+                RenderSlotKind::Search
+                | RenderSlotKind::Clock { .. }
+                | RenderSlotKind::SystemStatus
+                | RenderSlotKind::Systray => {
+                    if let Some((tw, th, ref rgba)) = slot.sprite_rgba_premul {
+                        blit_rgba_premul_over_bgra(
+                            pixels, width, height, slot.left, slot.top, tw, th, rgba,
+                        );
+                    } else {
+                        fill_rounded_rect(
+                            pixels,
+                            width,
+                            height,
+                            slot.left as f32,
+                            slot.top as f32,
+                            slot.right as f32,
+                            slot.bottom as f32,
+                            cap_r,
+                            style.surface_button,
+                            0.50,
+                            Some((style.accent_focus, 1.0, 0.35)),
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     // 2. Botón izquierdo: marca "Wlasma" usando `widgets/tasks.svg[z]` real del tema.
     if let Some((sw, sh, ref rgba)) = style.brand_item_rgba_premul {
         blit_rgba_premul_over_bgra(
@@ -502,6 +731,45 @@ unsafe fn composite_text_aa(
     }
 }
 
+/// Firma ligera FNV-1a para evitar repintados redundantes de `UpdateLayeredWindow` en `WM_TIMER`.
+pub(crate) fn compute_view_sig(width: i32, height: i32, style: &BarThemeStyle) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |hash: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *hash ^= b as u64;
+            *hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&mut h, &width.to_le_bytes());
+    mix(&mut h, &height.to_le_bytes());
+    mix(&mut h, style.title.as_bytes());
+    mix(&mut h, style.theme_label.as_bytes());
+    mix(&mut h, &[style.surface_window.r, style.surface_window.g, style.surface_window.b, style.surface_window.a]);
+    mix(&mut h, &[style.accent_focus.r, style.accent_focus.g, style.accent_focus.b, style.accent_focus.a]);
+    mix(&mut h, &[style.edit_mode as u8]);
+    mix(&mut h, &(style.slots.len() as u64).to_le_bytes());
+    for slot in &style.slots {
+        mix(&mut h, slot.widget_id.as_bytes());
+        mix(&mut h, slot.label.as_bytes());
+        mix(&mut h, &slot.left.to_le_bytes());
+        mix(&mut h, &slot.top.to_le_bytes());
+        mix(&mut h, &slot.right.to_le_bytes());
+        mix(&mut h, &slot.bottom.to_le_bytes());
+        if let RenderSlotKind::Clock { show_seconds, show_date } = slot.kind {
+            let clk = format_local_clock_opts(show_seconds, show_date);
+            mix(&mut h, clk.as_bytes());
+        } else if let RenderSlotKind::TaskItem { active, running, show_active_indicator } = slot.kind {
+            mix(&mut h, &[active as u8, running as u8, show_active_indicator as u8]);
+        }
+        mix(&mut h, &[slot.icon_rgba_premul.is_some() as u8]);
+    }
+    if style.slots.is_empty() {
+        let clk = format_local_clock_opts(true, true);
+        mix(&mut h, clk.as_bytes());
+    }
+    h
+}
+
 /// Renderiza la barra en una superficie 32-bit BGRA premultiplicada y la presenta con `UpdateLayeredWindow`.
 pub(crate) fn update_bar_layer(hwnd: HWND, style: &BarThemeStyle) {
     let mut win_rect = RECT::default();
@@ -603,64 +871,175 @@ pub(crate) fn update_bar_layer(hwnd: HWND, style: &BarThemeStyle) {
                 w!("Segoe UI"),
             );
 
-            let layout = compute_layout(width, height, style);
+            if style.edit_mode {
+        let bw = 2.0;
+        let c = style.accent_focus;
+        fill_rounded_rect(dst_pixels, width, height, 0.0, 0.0, width as f32, bw, 0.0, c, 0.90, None);
+        fill_rounded_rect(dst_pixels, width, height, 0.0, (height as f32 - bw).max(0.0), width as f32, height as f32, 0.0, c, 0.90, None);
+        fill_rounded_rect(dst_pixels, width, height, 0.0, 0.0, bw, height as f32, 0.0, c, 0.90, None);
+        fill_rounded_rect(dst_pixels, width, height, (width as f32 - bw).max(0.0), 0.0, width as f32, height as f32, 0.0, c, 0.90, None);
+    }
 
-            composite_text_aa(
-                dst_pixels,
-                mask_pixels,
-                mask_dc,
-                width,
-                height,
-                font_bold,
-                &style.title,
-                RECT {
-                    left: layout.brand_left + 26,
-                    top: layout.pill_top,
-                    right: layout.brand_right - 6,
-                    bottom: layout.pill_bottom,
-                },
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                style.text_primary,
-            );
+    if style.use_zone_slots || !style.slots.is_empty() {
+                for slot in &style.slots {
+                    if slot.right <= slot.left || slot.bottom <= slot.top {
+                        continue;
+                    }
+                    match slot.kind {
+                        RenderSlotKind::Spacer | RenderSlotKind::Separator => {}
+                        RenderSlotKind::Launcher => {
+                            composite_text_aa(
+                                dst_pixels,
+                                mask_pixels,
+                                mask_dc,
+                                width,
+                                height,
+                                font_bold,
+                                &slot.label,
+                                RECT {
+                                    left: slot.left + 26,
+                                    top: slot.top,
+                                    right: slot.right - 6,
+                                    bottom: slot.bottom,
+                                },
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                style.text_primary,
+                            );
+                        }
+                        RenderSlotKind::Clock {
+                            show_seconds,
+                            show_date,
+                        } => {
+                            let clock_text = format_local_clock_opts(show_seconds, show_date);
+                            composite_text_aa(
+                                dst_pixels,
+                                mask_pixels,
+                                mask_dc,
+                                width,
+                                height,
+                                font_bold,
+                                &clock_text,
+                                RECT {
+                                    left: slot.left,
+                                    top: slot.top,
+                                    right: slot.right,
+                                    bottom: slot.bottom,
+                                },
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                style.text_primary,
+                            );
+                        }
+                        RenderSlotKind::TaskItem { .. }
+                        | RenderSlotKind::Search
+                        | RenderSlotKind::SystemStatus
+                        | RenderSlotKind::Systray => {
+                            let mut text_left = slot.left + 6;
+                            if let Some((iw, ih, ref icon_rgba)) = slot.icon_rgba_premul {
+                                let icon_x = if slot.label.is_empty() {
+                                    slot.left + ((slot.right - slot.left - iw as i32) / 2).max(0)
+                                } else {
+                                    slot.left + 6
+                                };
+                                let icon_y = slot.top + ((slot.bottom - slot.top - ih as i32) / 2).max(0);
+                                blit_rgba_premul_over_bgra(
+                                    dst_pixels,
+                                    width,
+                                    height,
+                                    icon_x,
+                                    icon_y,
+                                    iw,
+                                    ih,
+                                    icon_rgba,
+                                );
+                                text_left = icon_x + iw as i32 + 4;
+                            }
+                            if !slot.label.is_empty() && text_left < slot.right - 4 {
+                                let align = if slot.icon_rgba_premul.is_some() {
+                                    DT_LEFT
+                                } else {
+                                    DT_CENTER
+                                };
+                                composite_text_aa(
+                                    dst_pixels,
+                                    mask_pixels,
+                                    mask_dc,
+                                    width,
+                                    height,
+                                    font_regular,
+                                    &slot.label,
+                                    RECT {
+                                        left: text_left,
+                                        top: slot.top,
+                                        right: slot.right - 6,
+                                        bottom: slot.bottom,
+                                    },
+                                    align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                                    style.text_primary,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                let layout = compute_layout(width, height, style);
 
-            if layout.theme_right > layout.theme_left + 80 {
                 composite_text_aa(
                     dst_pixels,
                     mask_pixels,
                     mask_dc,
                     width,
                     height,
-                    font_regular,
-                    &style.theme_label,
+                    font_bold,
+                    &style.title,
                     RECT {
-                        left: layout.theme_left + 10,
+                        left: layout.brand_left + 26,
                         top: layout.pill_top,
-                        right: layout.theme_right - 10,
+                        right: layout.brand_right - 6,
                         bottom: layout.pill_bottom,
                     },
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    style.text_secondary,
+                    style.text_primary,
+                );
+
+                if layout.theme_right > layout.theme_left + 80 {
+                    composite_text_aa(
+                        dst_pixels,
+                        mask_pixels,
+                        mask_dc,
+                        width,
+                        height,
+                        font_regular,
+                        &style.theme_label,
+                        RECT {
+                            left: layout.theme_left + 10,
+                            top: layout.pill_top,
+                            right: layout.theme_right - 10,
+                            bottom: layout.pill_bottom,
+                        },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                        style.text_secondary,
+                    );
+                }
+
+                let clock_text = format_local_clock_opts(true, true);
+                composite_text_aa(
+                    dst_pixels,
+                    mask_pixels,
+                    mask_dc,
+                    width,
+                    height,
+                    font_bold,
+                    &clock_text,
+                    RECT {
+                        left: layout.clock_left,
+                        top: layout.pill_top,
+                        right: layout.clock_right,
+                        bottom: layout.pill_bottom,
+                    },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    style.text_primary,
                 );
             }
-
-            let clock_text = format_local_clock();
-            composite_text_aa(
-                dst_pixels,
-                mask_pixels,
-                mask_dc,
-                width,
-                height,
-                font_bold,
-                &clock_text,
-                RECT {
-                    left: layout.clock_left,
-                    top: layout.pill_top,
-                    right: layout.clock_right,
-                    bottom: layout.pill_bottom,
-                },
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                style.text_primary,
-            );
 
             let _ = DeleteObject(font_bold.into());
             let _ = DeleteObject(font_regular.into());
@@ -707,7 +1086,7 @@ pub(crate) fn update_bar_layer(hwnd: HWND, style: &BarThemeStyle) {
 mod tests {
     use super::{
         blit_rgba_premul_over_bgra, format_local_clock, render_bar_backdrop, rounded_rect_sdf,
-        BarColor, BarThemeStyle,
+        BarColor, BarThemeStyle, RenderSlot, RenderSlotKind,
     };
 
     #[test]
@@ -762,5 +1141,28 @@ mod tests {
             }),
             "debe haber píxeles anti-aliased intermedios en los bordes redondeados"
         );
+    }
+
+    #[test]
+    fn renders_centered_clock_slot_in_zone_mode() {
+        let mut style = BarThemeStyle::default();
+        style.slots = vec![RenderSlot {
+            widget_id: "w-clock".into(),
+            label: String::new(),
+            left: 520,
+            top: 4,
+            right: 680,
+            bottom: 36,
+            kind: RenderSlotKind::Clock {
+                show_seconds: true,
+                show_date: true,
+            },
+            sprite_rgba_premul: None,
+            icon_rgba_premul: None,
+        }];
+        let mut pixels = vec![0u32; 1200 * 40];
+        render_bar_backdrop(&mut pixels, 1200, 40, &style);
+        let center_alpha = pixels[(20 * 1200) + 600] >> 24;
+        assert!(center_alpha > 0);
     }
 }

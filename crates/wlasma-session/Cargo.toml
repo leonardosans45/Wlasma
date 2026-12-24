@@ -7,5 +7,6 @@ license.workspace = true
 [dependencies]
 ctrlc.workspace = true
 wlasma-ipc = { path = "../wlasma-ipc" }
+wlasma-layout = { path = "../wlasma-layout" }
 wlasma-theme = { path = "../wlasma-theme" }
 wlasma-win32 = { path = "../wlasma-win32" }

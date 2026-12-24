@@ -4,7 +4,10 @@
 
 use std::process::ExitCode;
 
-use wlasma_ipc::{default_pipe_name, send_command, PanelMode, ShellCommand, ShellResponse};
+use wlasma_ipc::{
+    default_pipe_name, send_command, LayoutPanelEdge, LayoutPanelVisibility, LayoutPreset,
+    PanelMode, PinnedApp, ShellCommand, ShellResponse, WidgetKind, ZoneId,
+};
 use wlasma_theme::{AeroProfile, FrameBorders, KdeThemePackage, PanelEdge};
 use wlasma_win32::{enable_dpi_awareness, inspect_taskbar_diagnostics};
 
@@ -29,9 +32,24 @@ fn print_usage() {
     println!("  wlasma-ctl [--pipe <nombre_pipe>] launch <target>");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] switch-theme <ruta_carpeta> [--profile light|dark]");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] list-panels");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] list-windows");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] activate-window <hwnd>");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] create-panel <top|bottom> [--mode bar|dock] [--id <panel_id>]");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] set-panel-mode <panel_id> <bar|dock>");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] set-panel-visibility <panel_id> <always_visible|auto_hide>");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] remove-panel <panel_id>");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] apply-preset <winrust|pixelperch|muelle>");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] dump-layout");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] set-panel-edge <panel_id> <top|bottom>");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] add-widget <panel_id> <start|center|end> <kind> [--id <id>] [--label <txt>]");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] move-widget <panel_id> <widget_id> <start|center|end> [--index <n>]");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] remove-widget <panel_id> <widget_id>");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] pin-app <panel_id> <app_id> <label> <target>");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] unpin-app <panel_id> <app_id>");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] reorder-pin <panel_id> <app_id> <index>");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] hide-app <panel_id> <app_key>");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] unhide-app <panel_id> <app_key>");
+    println!("  wlasma-ctl [--pipe <nombre_pipe>] task-options <panel_id> [--show-labels true|false] [--show-icons true|false] [--show-pinned true|false] [--group-by-app true|false] [--show-active-indicator true|false]");
     println!("  wlasma-ctl [--pipe <nombre_pipe>] shutdown");
     println!("  wlasma-ctl inspect-theme <ruta_carpeta> [--profile light|dark]");
 }
@@ -42,7 +60,23 @@ fn parse_args() -> Result<Option<CliAction>, String> {
     let mut profile: Option<AeroProfile> = None;
     let mut panel_mode: Option<PanelMode> = None;
     let mut panel_id: Option<String> = None;
+    let mut widget_id: Option<String> = None;
+    let mut label: Option<String> = None;
+    let mut target_index: Option<usize> = None;
+    let mut show_pinned: Option<bool> = None;
+    let mut show_labels: Option<bool> = None;
+    let mut show_icons: Option<bool> = None;
+    let mut show_active_indicator: Option<bool> = None;
+    let mut group_by_app: Option<bool> = None;
     let mut positional = Vec::new();
+
+    let parse_bool = |raw: String, flag: &str| -> Result<bool, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "si" | "sí" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            other => Err(format!("valor booleano inválido para {flag}: '{other}'")),
+        }
+    };
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -64,10 +98,56 @@ fn parse_args() -> Result<Option<CliAction>, String> {
                 panel_mode = Some(raw.parse::<PanelMode>()?);
             }
             "--id" => {
-                panel_id = Some(
+                let v = args
+                    .next()
+                    .ok_or_else(|| "falta el valor después de --id".to_string())?;
+                panel_id = Some(v.clone());
+                widget_id = Some(v);
+            }
+            "--label" => {
+                label = Some(
                     args.next()
-                        .ok_or_else(|| "falta el valor después de --id".to_string())?,
+                        .ok_or_else(|| "falta el valor después de --label".to_string())?,
                 );
+            }
+            "--index" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "falta el valor después de --index".to_string())?;
+                target_index = Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| format!("índice inválido: '{raw}'"))?,
+                );
+            }
+            "--show-pinned" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "falta el valor después de --show-pinned".to_string())?;
+                show_pinned = Some(parse_bool(raw, "--show-pinned")?);
+            }
+            "--show-labels" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "falta el valor después de --show-labels".to_string())?;
+                show_labels = Some(parse_bool(raw, "--show-labels")?);
+            }
+            "--show-icons" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "falta el valor después de --show-icons".to_string())?;
+                show_icons = Some(parse_bool(raw, "--show-icons")?);
+            }
+            "--show-active-indicator" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "falta el valor después de --show-active-indicator".to_string())?;
+                show_active_indicator = Some(parse_bool(raw, "--show-active-indicator")?);
+            }
+            "--group-by-app" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "falta el valor después de --group-by-app".to_string())?;
+                group_by_app = Some(parse_bool(raw, "--group-by-app")?);
             }
             "-h" | "--help" => {
                 print_usage();
@@ -126,12 +206,156 @@ fn parse_args() -> Result<Option<CliAction>, String> {
                 },
             }))
         }
+        "set-panel-visibility" if positional.len() == 3 => {
+            let visibility = positional[2].parse::<LayoutPanelVisibility>()?;
+            Ok(Some(CliAction::Ipc {
+                pipe_name,
+                command: ShellCommand::SetPanelVisibility {
+                    panel_id: positional[1].clone(),
+                    visibility,
+                },
+            }))
+        }
         "remove-panel" if positional.len() == 2 => Ok(Some(CliAction::Ipc {
             pipe_name,
             command: ShellCommand::RemovePanel {
                 panel_id: positional[1].clone(),
             },
         })),
+        "apply-preset" if positional.len() == 2 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::ApplyPreset {
+                preset: positional[1].parse::<LayoutPreset>()?,
+            },
+        })),
+        "dump-layout" if positional.len() == 1 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::GetLayout,
+        })),
+        "set-panel-edge" if positional.len() == 3 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::SetPanelEdge {
+                panel_id: positional[1].clone(),
+                edge: positional[2].parse::<LayoutPanelEdge>()?,
+            },
+        })),
+        "add-widget" if positional.len() == 4 => {
+            let kind = match positional[3].trim().to_ascii_lowercase().as_str() {
+                "launcher" => WidgetKind::Launcher,
+                "search" => WidgetKind::Search,
+                "task_list" | "tasks" => WidgetKind::TaskList,
+                "clock" => WidgetKind::Clock,
+                "system_status" | "status" => WidgetKind::SystemStatus,
+                "systray" | "tray" => WidgetKind::Systray,
+                "separator" => WidgetKind::Separator,
+                "spacer" => WidgetKind::Spacer,
+                other => return Err(format!("tipo de widget desconocido: '{other}'")),
+            };
+            Ok(Some(CliAction::Ipc {
+                pipe_name,
+                command: ShellCommand::AddWidget {
+                    panel_id: positional[1].clone(),
+                    zone: positional[2].parse::<ZoneId>()?,
+                    widget_id,
+                    kind,
+                    label,
+                },
+            }))
+        }
+        "move-widget" if positional.len() == 4 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::MoveWidget {
+                panel_id: positional[1].clone(),
+                widget_id: positional[2].clone(),
+                target_zone: positional[3].parse::<ZoneId>()?,
+                target_index,
+            },
+        })),
+        "remove-widget" if positional.len() == 3 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::RemoveWidget {
+                panel_id: positional[1].clone(),
+                widget_id: positional[2].clone(),
+            },
+        })),
+        "pin-app" if positional.len() >= 5 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::PinApp {
+                panel_id: positional[1].clone(),
+                widget_id: None,
+                app: PinnedApp {
+                    id: positional[2].clone(),
+                    label: positional[3].clone(),
+                    target: positional[4..].join(" "),
+                    args: Vec::new(),
+                    aumid: None,
+                    icon: None,
+                },
+            },
+        })),
+        "unpin-app" if positional.len() == 3 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::UnpinApp {
+                panel_id: positional[1].clone(),
+                widget_id: None,
+                app_id: positional[2].clone(),
+            },
+        })),
+        "reorder-pin" if positional.len() == 4 => {
+            let new_index = positional[3]
+                .parse::<usize>()
+                .map_err(|_| format!("índice inválido: '{}'", positional[3]))?;
+            Ok(Some(CliAction::Ipc {
+                pipe_name,
+                command: ShellCommand::ReorderPinnedApp {
+                    panel_id: positional[1].clone(),
+                    widget_id: None,
+                    app_id: positional[2].clone(),
+                    new_index,
+                },
+            }))
+        }
+        "hide-app" if positional.len() == 3 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::HideTaskApp {
+                panel_id: positional[1].clone(),
+                widget_id: None,
+                app_key: positional[2].clone(),
+            },
+        })),
+        "unhide-app" if positional.len() == 3 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::UnhideTaskApp {
+                panel_id: positional[1].clone(),
+                widget_id: None,
+                app_key: positional[2].clone(),
+            },
+        })),
+        "task-options" if positional.len() == 2 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::UpdateTaskListOptions {
+                panel_id: positional[1].clone(),
+                widget_id: None,
+                show_pinned,
+                show_labels,
+                show_icons,
+                show_active_indicator,
+                group_by_app,
+            },
+        })),
+        "list-windows" if positional.len() == 1 => Ok(Some(CliAction::Ipc {
+            pipe_name,
+            command: ShellCommand::ListWindows,
+        })),
+        "activate-window" if positional.len() == 2 => {
+            let hwnd = positional[1]
+                .parse::<isize>()
+                .map_err(|_| format!("hwnd inválido: '{}'", positional[1]))?;
+            Ok(Some(CliAction::Ipc {
+                pipe_name,
+                command: ShellCommand::ActivateWindow { hwnd },
+            }))
+        }
         "shutdown" if positional.len() == 1 => Ok(Some(CliAction::Ipc {
             pipe_name,
             command: ShellCommand::Shutdown,
@@ -339,6 +563,34 @@ fn main() -> ExitCode {
                         p.panel_id, p.edge, p.mode, p.height_px
                     );
                 }
+                ExitCode::SUCCESS
+            }
+            Ok(ShellResponse::Layout { config }) => {
+                if let Ok(pretty) = serde_json::to_string_pretty(&config) {
+                    println!("{pretty}");
+                }
+                ExitCode::SUCCESS
+            }
+            Ok(ShellResponse::LayoutUpdated { message }) => {
+                println!("LayoutUpdated: {message}");
+                ExitCode::SUCCESS
+            }
+            Ok(ShellResponse::Windows { windows }) => {
+                println!("Ventanas abiertas ({}):", windows.len());
+                for w in windows {
+                    let state = if w.active {
+                        "activa"
+                    } else if w.minimized {
+                        "minimizada"
+                    } else {
+                        "abierta"
+                    };
+                    println!("  [{}] ({state}) {} — {}", w.hwnd, w.title, w.exe);
+                }
+                ExitCode::SUCCESS
+            }
+            Ok(ShellResponse::WindowActivated { hwnd }) => {
+                println!("WindowActivated: {hwnd}");
                 ExitCode::SUCCESS
             }
             Ok(ShellResponse::ShuttingDown) => {

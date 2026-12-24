@@ -12,6 +12,10 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+pub use wlasma_layout::{
+    LayoutConfig, LayoutPreset, PanelEdge as LayoutPanelEdge, PanelVisibility as LayoutPanelVisibility,
+    PinnedApp, WidgetKind, ZoneId,
+};
 
 /// Nombre base del Named Pipe de Wlasma cuando no se dispone de usuario de sesión.
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\wlasma-session-ipc";
@@ -89,7 +93,21 @@ pub struct PanelInfo {
     pub panel_id: String,
     pub edge: String,
     pub mode: PanelMode,
+    #[serde(default)]
+    pub visibility: LayoutPanelVisibility,
     pub height_px: i32,
+}
+
+/// Información serializable de una ventana de usuario abierta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    #[serde(default)]
+    pub aumid: Option<String>,
+    pub exe: String,
+    pub minimized: bool,
+    pub active: bool,
 }
 
 /// Comandos que los módulos o `wlasma-ctl` pueden enviar al proceso de sesión.
@@ -116,10 +134,106 @@ pub enum ShellCommand {
     },
     /// Cambio de modo (`bar` / `dock`) para un panel existente.
     SetPanelMode { panel_id: String, mode: PanelMode },
+    /// Cambio de visibilidad (`always_visible` / `auto_hide`) para un panel existente.
+    SetPanelVisibility {
+        panel_id: String,
+        visibility: LayoutPanelVisibility,
+    },
     /// Cierra y elimina un panel existente de la sesión.
     RemovePanel { panel_id: String },
     /// Lista todos los paneles registrados en la sesión.
     ListPanels,
+    /// Devuelve el `wlasma-layout.json` activo en la sesión (solo lectura).
+    GetLayout,
+    /// Aplica un preset integrado (`winrust`, `pixelperch`, `muelle`) y lo guarda.
+    ApplyPreset { preset: LayoutPreset },
+    /// Cambia el borde (`top` / `bottom`) de un panel específico.
+    SetPanelEdge {
+        panel_id: String,
+        edge: LayoutPanelEdge,
+    },
+    /// Añade un widget a una zona (`start`/`center`/`end`) de `panel_id`.
+    AddWidget {
+        panel_id: String,
+        zone: ZoneId,
+        #[serde(default)]
+        widget_id: Option<String>,
+        kind: WidgetKind,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    /// Mueve o reordena un widget dentro de `panel_id`.
+    MoveWidget {
+        panel_id: String,
+        widget_id: String,
+        target_zone: ZoneId,
+        #[serde(default)]
+        target_index: Option<usize>,
+    },
+    /// Elimina un widget de `panel_id`.
+    RemoveWidget { panel_id: String, widget_id: String },
+    /// Muestra u oculta un widget individual de `panel_id`.
+    SetWidgetVisible {
+        panel_id: String,
+        widget_id: String,
+        visible: bool,
+    },
+    /// Ancla una app en el `TaskList` de `panel_id`.
+    PinApp {
+        panel_id: String,
+        #[serde(default)]
+        widget_id: Option<String>,
+        app: PinnedApp,
+    },
+    /// Desancla una app en el `TaskList` de `panel_id`.
+    UnpinApp {
+        panel_id: String,
+        #[serde(default)]
+        widget_id: Option<String>,
+        app_id: String,
+    },
+    /// Reordena una app anclada dentro del `TaskList` de `panel_id`.
+    ReorderPinnedApp {
+        panel_id: String,
+        #[serde(default)]
+        widget_id: Option<String>,
+        app_id: String,
+        new_index: usize,
+    },
+    /// Oculta una app dentro del `TaskList` de `panel_id`.
+    HideTaskApp {
+        panel_id: String,
+        #[serde(default)]
+        widget_id: Option<String>,
+        app_key: String,
+    },
+    /// Vuelve a mostrar una app oculta dentro del `TaskList` de `panel_id`.
+    UnhideTaskApp {
+        panel_id: String,
+        #[serde(default)]
+        widget_id: Option<String>,
+        app_key: String,
+    },
+    /// Actualiza opciones de visualización/agrupación del `TaskList` de `panel_id`.
+    UpdateTaskListOptions {
+        panel_id: String,
+        #[serde(default)]
+        widget_id: Option<String>,
+        #[serde(default)]
+        show_pinned: Option<bool>,
+        #[serde(default)]
+        show_labels: Option<bool>,
+        #[serde(default)]
+        show_icons: Option<bool>,
+        #[serde(default)]
+        show_active_indicator: Option<bool>,
+        #[serde(default)]
+        group_by_app: Option<bool>,
+    },
+    /// Devuelve el snapshot en memoria de ventanas abiertas (solo lectura).
+    ListWindows,
+    /// Activa, restaura o minimiza una ventana por su `hwnd`.
+    ActivateWindow { hwnd: isize },
     /// Solicitud de cierre limpio de la sesión de Wlasma.
     Shutdown,
 }
@@ -142,6 +256,14 @@ pub enum ShellResponse {
     PanelRemoved { panel_id: String },
     /// Lista de paneles registrados en la sesión.
     Panels { panels: Vec<PanelInfo> },
+    /// Layout completo activo en la sesión.
+    Layout { config: LayoutConfig },
+    /// Confirmación de actualización persistida en `wlasma-layout.json`.
+    LayoutUpdated { message: String },
+    /// Snapshot de ventanas abiertas de usuario.
+    Windows { windows: Vec<WindowInfo> },
+    /// Confirmación de activación o minimización de ventana.
+    WindowActivated { hwnd: isize },
     /// Confirmación de inicio de cierre limpio de la sesión.
     ShuttingDown,
     /// Error al procesar o ejecutar un comando.
@@ -246,7 +368,10 @@ fn open_pipe_with_retry(pipe_name: &str) -> Result<std::fs::File, IpcError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_pipe_name, IpcError, PanelInfo, PanelMode, ShellCommand, ShellResponse};
+    use super::{
+        default_pipe_name, IpcError, LayoutPanelEdge, LayoutPreset, PanelInfo, PanelMode,
+        ShellCommand, ShellResponse, ZoneId,
+    };
 
     #[test]
     fn roundtrip_commands_jsonl() {
@@ -303,6 +428,7 @@ mod tests {
             panel_id: "panel-1".to_string(),
             edge: "top".to_string(),
             mode: PanelMode::Bar,
+            visibility: crate::LayoutPanelVisibility::AlwaysVisible,
             height_px: 40,
         };
         let cases = [
@@ -346,6 +472,75 @@ mod tests {
             ShellCommand::from_jsonl("  \r\n"),
             Err(IpcError::EmptyMessage)
         ));
+    }
+
+    #[test]
+    fn roundtrip_layout_and_task_commands() {
+        let cases = [
+            ShellCommand::GetLayout,
+            ShellCommand::ApplyPreset {
+                preset: LayoutPreset::Muelle,
+            },
+            ShellCommand::SetPanelEdge {
+                panel_id: "panel-top".to_string(),
+                edge: LayoutPanelEdge::Bottom,
+            },
+            ShellCommand::MoveWidget {
+                panel_id: "panel-top".to_string(),
+                widget_id: "w-clock".to_string(),
+                target_zone: ZoneId::Center,
+                target_index: Some(0),
+            },
+            ShellCommand::UpdateTaskListOptions {
+                panel_id: "panel-dock".to_string(),
+                widget_id: None,
+                show_pinned: Some(true),
+                show_labels: Some(false),
+                show_icons: Some(true),
+                show_active_indicator: Some(true),
+                group_by_app: Some(false),
+            },
+        ];
+
+        for cmd in cases {
+            let line = cmd.to_jsonl().expect("serializar comando layout");
+            let parsed = ShellCommand::from_jsonl(&line).expect("deserializar comando layout");
+            assert_eq!(parsed, cmd);
+        }
+
+        let resp = ShellResponse::LayoutUpdated {
+            message: "ok".to_string(),
+        };
+        let rline = resp.to_jsonl().expect("serializar respuesta layout");
+        assert_eq!(ShellResponse::from_jsonl(&rline).unwrap(), resp);
+    }
+
+    #[test]
+    fn windows_commands_and_responses_roundtrip() {
+        let cmd_list = ShellCommand::ListWindows;
+        let line = cmd_list.to_jsonl().unwrap();
+        assert_eq!(ShellCommand::from_jsonl(&line).unwrap(), cmd_list);
+
+        let cmd_act = ShellCommand::ActivateWindow { hwnd: 4242 };
+        let line = cmd_act.to_jsonl().unwrap();
+        assert_eq!(ShellCommand::from_jsonl(&line).unwrap(), cmd_act);
+
+        let resp_list = ShellResponse::Windows {
+            windows: vec![crate::WindowInfo {
+                hwnd: 4242,
+                title: "Bloc de notas".to_string(),
+                aumid: None,
+                exe: r"C:\Windows\notepad.exe".to_string(),
+                minimized: false,
+                active: true,
+            }],
+        };
+        let rline = resp_list.to_jsonl().unwrap();
+        assert_eq!(ShellResponse::from_jsonl(&rline).unwrap(), resp_list);
+
+        let resp_act = ShellResponse::WindowActivated { hwnd: 4242 };
+        let rline = resp_act.to_jsonl().unwrap();
+        assert_eq!(ShellResponse::from_jsonl(&rline).unwrap(), resp_act);
     }
 
     #[test]

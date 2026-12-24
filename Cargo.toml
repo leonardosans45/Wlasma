@@ -4,6 +4,7 @@ members = [
     "crates/wlasma-win32",
     "crates/wlasma-ipc",
     "crates/wlasma-theme",
+    "crates/wlasma-layout",
     "crates/wlasma-session",
     "crates/wlasma-ctl",
 ]
@@ -26,11 +27,15 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

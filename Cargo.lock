@@ -669,13 +669,25 @@ dependencies = [
 name = "wlasma-ctl"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "wlasma-ipc",
+ "wlasma-layout",
  "wlasma-theme",
  "wlasma-win32",
 ]
 
 [[package]]
 name = "wlasma-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "wlasma-layout",
+]
+
+[[package]]
+name = "wlasma-layout"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -689,6 +701,7 @@ version = "0.1.0"
 dependencies = [
  "ctrlc",
  "wlasma-ipc",
+ "wlasma-layout",
  "wlasma-theme",
  "wlasma-win32",
 ]
